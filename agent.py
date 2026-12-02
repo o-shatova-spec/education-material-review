@@ -173,12 +173,16 @@ def build_pravopys_index():
     return index
 
 
+
 def find_pravopys_rules(query, limit=5):
-    """Пошук нормативних параграфів Правопису
-    за типом мовної помилки.
+    """Пошук параграфів Правопису 2026
+    з урахуванням категорії мовної помилки.
+
+    Повертає кандидатів на релевантні правила,
+    а не автоматично підтверджені порушення.
     """
 
-    if not query or not query.strip():
+    if not isinstance(query, str) or not query.strip():
         return []
 
     if limit <= 0:
@@ -186,107 +190,183 @@ def find_pravopys_rules(query, limit=5):
 
     index = build_pravopys_index()
 
-    query_lower = query.lower()
+    def normalize(text):
+        return (
+            text.lower()
+            .replace("’", "'")
+            .replace("ʼ", "'")
+            .replace("`", "'")
+        )
 
-    # Уніфікуємо апострофи для пошуку.
-    query_lower = (
-        query_lower.replace("’", "'")
-        .replace("ʼ", "'")
-    )
+    query_lower = normalize(query)
 
-    # Додаткові терміни для тематичного пошуку.
-    topics = {
-        "апостроф": [
-            "апостроф",
-            "губних",
-            "префікс",
-        ],
-        "м'який знак": [
-            "м'який знак",
-            "знак м'якшення",
-        ],
-        "дефіс": [
-            "дефіс",
-            "через дефіс",
-            "складних слів",
-        ],
-        "разом": [
-            "разом",
-            "окремо",
-        ],
-        "окремо": [
-            "окремо",
-            "разом",
-        ],
-        "велика літера": [
-            "велика літера",
-            "власні назви",
-            "географічні назви",
-        ],
-        "відмінювання": [
-            "відмінювання",
-            "відмінок",
-            "закінчення",
-        ],
-        "кома": [
-            "кома",
-            "складнопідряд",
-            "підрядна частина",
-        ],
-        "пунктуація": [
-            "розділові знаки",
-            "кома",
-            "тире",
-        ],
+    # Категорії мають різні нормативні ознаки.
+    categories = {
+        "foreign_apostrophe": {
+            "triggers": [
+                "обєкт", "об'єкт",
+                "іншомов", "запозичен",
+                "ін'єкц", "інєкц",
+            ],
+            "expressions": [
+                "апостроф",
+                "іншомовного походження",
+            ],
+        },
+        "apostrophe": {
+            "triggers": ["апостроф"],
+            "expressions": [
+                "апостроф",
+            ],
+        },
+        "geographical_names": {
+            "triggers": [
+                "географіч", "назва річки",
+                "назви річок", "назва держав",
+                "назви держав", "україни",
+                "дніпро",
+            ],
+            "expressions": [
+                "географічні назви",
+                "географічні власні назви",
+                "з великої букви",
+                "з великої літери",
+            ],
+        },
+        "capitalization": {
+            "triggers": [
+                "велика літера", "велика буква",
+                "малої літери", "малої букви",
+                "власні назви",
+            ],
+            "expressions": [
+                "великої букви",
+                "великої літери",
+                "власні назви",
+            ],
+        },
+        "subordinate_clause": {
+            "triggers": [
+                "складнопідряд", "підрядн",
+                "поясніть чому",
+                "безконтрольно це",
+            ],
+            "expressions": [
+                "підрядн",
+                "складнопідрядн",
+                "кома",
+            ],
+        },
+        "punctuation": {
+            "triggers": [
+                "пунктуац", "кома",
+                "розділовий знак",
+            ],
+            "expressions": [
+                "кома",
+                "підрядн",
+                "розділові знаки",
+            ],
+        },
+        "separate_writing": {
+            "triggers": [
+                "будьласка", "будь ласка",
+                "окремо", "разом",
+            ],
+            "expressions": [
+                "окремо",
+                "частки",
+                "написання слів",
+            ],
+        },
+        "hyphen": {
+            "triggers": ["дефіс", "через дефіс"],
+            "expressions": [
+                "дефіс",
+                "через дефіс",
+            ],
+        },
+        "soft_sign": {
+            "triggers": [
+                "м'який знак",
+                "знак м'якшення",
+            ],
+            "expressions": [
+                "м'який знак",
+                "знак м'якшення",
+            ],
+        },
+        "declension": {
+            "triggers": [
+                "відмінюван", "відмінок",
+                "закінчення",
+            ],
+            "expressions": [
+                "відмінювання",
+                "відмінок",
+                "закінчення",
+            ],
+        },
     }
 
+    active_categories = []
+
+    for name, settings in categories.items():
+        if any(
+            trigger in query_lower
+            for trigger in settings["triggers"]
+        ):
+            active_categories.append(name)
+
+    # Підсилюємо пошукові терміни, але
+    # не вважаємо їх нормативним доказом.
     search_terms = set(
         re.findall(
-            r"[а-щьюяєіїґ]{3,}",
+            r"[а-щьюяєіїґ]{4,}",
             query_lower
         )
     )
 
-    active_expressions = []
+    expressions = []
 
-    for topic, expressions in topics.items():
-        if topic in query_lower:
-            active_expressions.extend(expressions)
-
-            for expression in expressions:
-                search_terms.update(
-                    re.findall(
-                        r"[а-щьюяєіїґ]{3,}",
-                        expression
-                    )
-                )
+    for name in active_categories:
+        expressions.extend(
+            categories[name]["expressions"]
+        )
 
     results = []
 
     for number, rule in index.items():
-        rule_text = rule["text"]
+        text = normalize(rule["text"])
 
-        normalized_text = (
-            rule_text.lower()
-            .replace("’", "'")
-            .replace("ʼ", "'")
-        )
+        # Початок параграфа важливіший
+        # для визначення його тематики.
+        heading_area = text[:350]
 
-        rule_words = set(
+        words = set(
             re.findall(
-                r"[а-щьюяєіїґ]{3,}",
-                normalized_text
+                r"[а-щьюяєіїґ]{4,}",
+                text
             )
         )
 
-        score = len(
-            search_terms & rule_words
-        )
+        score = len(search_terms & words)
 
-        # Підсилюємо тематичні словосполучення.
-        for expression in active_expressions:
-            if expression in normalized_text:
-                score += 5
+        for expression in expressions:
+            if expression in heading_area:
+                score += 12
+            elif expression in text:
+                score += 3
+
+        # Для іншомовних слів з апострофом
+        # пріоритетним кандидатом є § 138.
+        if "foreign_apostrophe" in active_categories:
+            if number == 138:
+                score += 60
+
+        # Не підвищуємо автоматично § 7
+        # для всіх випадків з апострофом:
+        # застосовність залежить від слова.
 
         if score <= 0:
             continue
@@ -294,7 +374,7 @@ def find_pravopys_rules(query, limit=5):
         results.append({
             "paragraph": number,
             "page": rule["page"],
-            "text": rule_text,
+            "text": rule["text"],
             "score": score,
         })
 
@@ -306,6 +386,7 @@ def find_pravopys_rules(query, limit=5):
     )
 
     return results[:limit]
+
 
 
     
@@ -740,9 +821,13 @@ def review_chunk(
         start=1,
     ):
         rules = find_pravopys_rules(
-            item["search_query"],
-            limit=3,
-        )
+    " ".join([
+        item["search_query"],
+        item["issue"],
+        item["quote"],
+    ]),
+    limit=3,
+)
 
         rule_parts = []
 
