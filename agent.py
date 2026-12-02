@@ -76,45 +76,169 @@ def load_pravopys_pages():
 
 
 
+
+@lru_cache(maxsize=1)
+def build_pravopys_index():
+    """Побудувати індекс параграфів Правопису 2026.
+
+    Зберігає номер параграфа, сторінку PDF
+    і текст нормативного положення.
+    """
+
+    pages = load_pravopys_pages()
+
+    # Пропускаємо початкові службові сторінки.
+    # Межу потрібно перевірити для конкретного PDF.
+    pages = [
+        page for page in pages
+        if page["page"] >= 15
+    ]
+
+    full_text_parts = []
+    page_positions = []
+    current_position = 0
+
+    for page in pages:
+        page_text = page["text"] + "\n"
+        page_positions.append(
+            (current_position, page["page"])
+        )
+        full_text_parts.append(page_text)
+        current_position += len(page_text)
+
+    full_text = "".join(full_text_parts)
+
+    # Шукаємо заголовки параграфів на початку рядка.
+    pattern = re.compile(
+        r"(?m)^[ \t]*§[ \t]*(\d{1,3})[ \t]*\.?"
+        r"(?=[ \t\n]|$)"
+    )
+
+    matches = []
+
+    # Беремо послідовність § 1, § 2 ... § 168.
+    expected = 1
+
+    for match in pattern.finditer(full_text):
+        number = int(match.group(1))
+
+        if number == expected:
+            matches.append(match)
+            expected += 1
+
+        if expected == 169:
+            break
+
+    if len(matches) != 168:
+        raise ValueError(
+            "Не вдалося надійно виділити всі "
+            "168 параграфів Правопису. "
+            f"Знайдено послідовно: {len(matches)}. "
+            "Потрібно перевірити структуру PDF."
+        )
+
+    index = {}
+
+    for i, match in enumerate(matches):
+        number = int(match.group(1))
+
+        start = match.start()
+
+        if i + 1 < len(matches):
+            end = matches[i + 1].start()
+        else:
+            # Для останнього параграфа не додаємо
+            # весь залишок PDF без перевірки.
+            end = min(
+                len(full_text),
+                start + 20000
+            )
+
+        text = full_text[start:end].strip()
+
+        page_number = None
+
+        for position, page in page_positions:
+            if position <= start:
+                page_number = page
+            else:
+                break
+
+        index[number] = {
+            "paragraph": number,
+            "page": page_number,
+            "text": text,
+        }
+
+    return index
+
+
 def find_pravopys_rules(query, limit=5):
-    """Пошук положень Правопису 2026
-    за описом можливої мовної помилки.
+    """Пошук нормативних параграфів Правопису
+    за типом мовної помилки.
     """
 
     if not query or not query.strip():
         return []
 
-    # Тематичні поняття для пошуку.
-    topics = {
-        "апостроф": [
-            "апостроф", "після префікса",
-            "твердий знак",
-        ],
-        "м'який знак": [
-            "м'який знак", "знак м'якшення",
-        ],
-        "дефіс": [
-            "дефіс", "через дефіс",
-            "складні слова",
-        ],
-        "разом окремо": [
-            "разом", "окремо", "написання слів",
-        ],
-        "велика літера": [
-            "велика літера", "власні назви",
-            "назви установ",
-        ],
-        "відмінювання": [
-            "відмінювання", "відмінок",
-            "закінчення", "родовий відмінок",
-        ],
-        "пунктуація": [
-            "розділові знаки", "кома",
-            "тире", "двокрапка", "крапка з комою",
-        ],
-    }
+    if limit <= 0:
+        return []
+
+    index = build_pravopys_index()
 
     query_lower = query.lower()
+
+    # Уніфікуємо апострофи для пошуку.
+    query_lower = (
+        query_lower.replace("’", "'")
+        .replace("ʼ", "'")
+    )
+
+    # Додаткові терміни для тематичного пошуку.
+    topics = {
+        "апостроф": [
+            "апостроф",
+            "губних",
+            "префікс",
+        ],
+        "м'який знак": [
+            "м'який знак",
+            "знак м'якшення",
+        ],
+        "дефіс": [
+            "дефіс",
+            "через дефіс",
+            "складних слів",
+        ],
+        "разом": [
+            "разом",
+            "окремо",
+        ],
+        "окремо": [
+            "окремо",
+            "разом",
+        ],
+        "велика літера": [
+            "велика літера",
+            "власні назви",
+            "географічні назви",
+        ],
+        "відмінювання": [
+            "відмінювання",
+            "відмінок",
+            "закінчення",
+        ],
+        "кома": [
+            "кома",
+            "складнопідряд",
+            "підрядна частина",
+        ],
+        "пунктуація": [
+            "розділові знаки",
+            "кома",
+            "тире",
+        ],
+    }
 
     search_terms = set(
         re.findall(
@@ -123,14 +247,12 @@ def find_pravopys_rules(query, limit=5):
         )
     )
 
+    active_expressions = []
+
     for topic, expressions in topics.items():
-        if (
-            topic in query_lower
-            or any(
-                expression in query_lower
-                for expression in expressions
-            )
-        ):
+        if topic in query_lower:
+            active_expressions.extend(expressions)
+
             for expression in expressions:
                 search_terms.update(
                     re.findall(
@@ -141,60 +263,50 @@ def find_pravopys_rules(query, limit=5):
 
     results = []
 
-    for page in load_pravopys_pages():
-        text = page["text"]
+    for number, rule in index.items():
+        rule_text = rule["text"]
 
-        # Розбиваємо сторінку на фрагменти.
-        paragraphs = re.split(
-            r"\n\s*\n",
-            text
+        normalized_text = (
+            rule_text.lower()
+            .replace("’", "'")
+            .replace("ʼ", "'")
         )
 
-        for paragraph in paragraphs:
-            paragraph = paragraph.strip()
-
-            if len(paragraph) < 40:
-                continue
-
-            paragraph_lower = paragraph.lower()
-
-            paragraph_words = set(
-                re.findall(
-                    r"[а-щьюяєіїґ]{3,}",
-                    paragraph_lower
-                )
+        rule_words = set(
+            re.findall(
+                r"[а-щьюяєіїґ]{3,}",
+                normalized_text
             )
+        )
 
-            score = len(
-                search_terms & paragraph_words
-            )
+        score = len(
+            search_terms & rule_words
+        )
 
-            # Додаткова вага для точних
-            # тематичних словосполучень.
-            for topic, expressions in topics.items():
-                if (
-                    topic in query_lower
-                    or topic.replace(
-                        " ", ""
-                    ) in query_lower.replace(" ", "")
-                ):
-                    for expression in expressions:
-                        if expression in paragraph_lower:
-                            score += 3
+        # Підсилюємо тематичні словосполучення.
+        for expression in active_expressions:
+            if expression in normalized_text:
+                score += 5
 
-            if score > 0:
-                results.append({
-                    "page": page["page"],
-                    "text": paragraph,
-                    "score": score,
-                })
+        if score <= 0:
+            continue
+
+        results.append({
+            "paragraph": number,
+            "page": rule["page"],
+            "text": rule_text,
+            "score": score,
+        })
 
     results.sort(
-        key=lambda item: item["score"],
-        reverse=True
+        key=lambda item: (
+            -item["score"],
+            item["paragraph"],
+        )
     )
 
     return results[:limit]
+
 
     
 
