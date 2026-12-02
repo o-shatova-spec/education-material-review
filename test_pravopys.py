@@ -6,6 +6,7 @@ from agent import (
     PRAVOPYS_FILE,
     MAX_CHARS_PER_CHUNK,
     load_pravopys_pages,
+    build_pravopys_index,
     find_pravopys_rules,
     build_chunks,
 )
@@ -31,8 +32,10 @@ class TestPravopys2026(unittest.TestCase):
         )
 
         self.assertTrue(
-            any("правопис" in p["text"].lower()
-                for p in pages),
+            any(
+                "правопис" in p["text"].lower()
+                for p in pages
+            ),
             "У PDF не знайдено тексту про Правопис."
         )
 
@@ -44,6 +47,34 @@ class TestPravopys2026(unittest.TestCase):
             self.assertIsInstance(page["page"], int)
             self.assertGreater(page["page"], 0)
             self.assertTrue(page["text"].strip())
+
+    def test_pravopys_index(self):
+        """Перевірити індексацію всіх 168 параграфів."""
+        index = build_pravopys_index()
+
+        self.assertEqual(
+            set(index.keys()),
+            set(range(1, 169)),
+            "Індекс має містити параграфи від 1 до 168."
+        )
+
+        for number, rule in index.items():
+            self.assertEqual(
+                rule["paragraph"],
+                number
+            )
+            self.assertIsInstance(
+                rule["page"],
+                int
+            )
+            self.assertGreater(
+                rule["page"],
+                0
+            )
+            self.assertTrue(
+                rule["text"].strip(),
+                f"Параграф {number} не містить тексту."
+            )
 
     def test_search_apostrophe(self):
         """Пошук правил щодо апострофа."""
@@ -59,8 +90,10 @@ class TestPravopys2026(unittest.TestCase):
         )
 
         self.assertTrue(
-            any("апостроф" in r["text"].lower()
-                for r in results),
+            any(
+                "апостроф" in r["text"].lower()
+                for r in results
+            ),
             "У знайдених фрагментах немає правила про апостроф."
         )
 
