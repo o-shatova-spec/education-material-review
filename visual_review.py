@@ -8,6 +8,7 @@
 import base64
 import json
 import re
+import time
 from io import BytesIO
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -73,8 +74,10 @@ def collect_visual_items(file):
                     notes.append('У DOCX не знайдено окремих файлів зображень.')
         except BadZipFile as exc:
             raise ValueError('Не вдалося відкрити зображення DOCX: пошкоджений файл.') from exc
+    elif name.endswith('.pptx'):
+        return _pptx_visual_items(data, MAX_ITEMS)
     else:
-        raise ValueError('Для візуальної експертизи потрібен PDF або DOCX.')
+        raise ValueError('Для візуальної експертизи потрібен PDF, DOCX або PPTX.')
 
     return items, notes
 
@@ -127,19 +130,30 @@ def review_visual_item(item, subject, grade, api_key, model=MODEL):
         headers={'x-goog-api-key': api_key, 'Content-Type': 'application/json'},
         method='POST',
     )
-    try:
-        with urlopen(request, timeout=120) as response:
-            result = json.load(response)
-    except HTTPError as exc:
-        if exc.code == 429:
-            raise RuntimeError('Вичерпано квоту Gemini API (HTTP 429).') from None
-        if exc.code in (401, 403):
-            raise RuntimeError('Немає доступу до Gemini API (HTTP 401/403).') from None
-        if exc.code == 404:
-            raise RuntimeError(f'Модель {model} не знайдено (HTTP 404).') from None
-        raise RuntimeError(f'Помилка Gemini API: HTTP {exc.code}.') from None
-    except (URLError, TimeoutError):
-        raise RuntimeError('Проблема з підключенням до Gemini API.') from None
+    # Тимчасові збої сервера (5xx): обмежені повтори із затримкою.
+    # HTTP 429, проблеми ключа та 404 не повторюємо автоматично.
+    delays = (1.5, 4.0)
+    for attempt in range(len(delays) + 1):
+        try:
+            with urlopen(request, timeout=120) as response:
+                result = json.load(response)
+            break
+        except HTTPError as exc:
+            if exc.code in (500, 502, 503, 504) and attempt < len(delays):
+                time.sleep(delays[attempt])
+                continue
+            if exc.code == 429:
+                raise RuntimeError('Вичерпано квоту Gemini API (HTTP 429).') from None
+            if exc.code in (401, 403):
+                raise RuntimeError('Немає доступу до Gemini API (HTTP 401/403).') from None
+            if exc.code == 404:
+                raise RuntimeError(f'Модель {model} не знайдено (HTTP 404).') from None
+            raise RuntimeError(f'Помилка Gemini API: HTTP {exc.code}.') from None
+        except (URLError, TimeoutError):
+            if attempt < len(delays):
+                time.sleep(delays[attempt])
+                continue
+            raise RuntimeError('Проблема з підключенням до Gemini API.') from None
 
     candidates = result.get('candidates') or []
     parts = ((candidates[0].get('content') or {}).get('parts') or []) if candidates else []
@@ -167,3 +181,127 @@ def review_visual_item(item, subject, grade, api_key, model=MODEL):
         status = 'Потребує перевірки'
     return {'status': status, 'summary': str(parsed.get('summary', ''))[:1800],
             'findings': findings}
+
+# ------------------ ПРЕЗЕНТАЦІЇ PPTX ------------------
+# Обробляємо структуру PowerPoint через стандартну бібліотеку Python,
+# щоб не вимагати встановлення нових залежностей Streamlit.
+import posixpath
+import xml.etree.ElementTree as ET
+
+_P = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+_A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+_REL = 'http://schemas.openxmlformats.org/package/2006/relationships'
+_C = 'http://schemas.openxmlformats.org/drawingml/2006/chart'
+
+
+def _pptx_slide_files(names):
+    matches = []
+    for name in names:
+        m = re.fullmatch(r'ppt/slides/slide(\d+)\.xml', name)
+        if m:
+            matches.append((int(m.group(1)), name))
+    return sorted(matches)
+
+
+def _pptx_relationships(archive, slide_path):
+    folder, filename = slide_path.rsplit('/', 1)
+    rel_path = folder + '/_rels/' + filename + '.rels'
+    if rel_path not in archive.namelist():
+        return {}
+    root = ET.fromstring(archive.read(rel_path))
+    rels = {}
+    for node in root.findall(f'{{{_REL}}}Relationship'):
+        target = node.get('Target', '')
+        rel_id = node.get('Id')
+        typ = node.get('Type', '')
+        external = node.get('TargetMode') == 'External'
+        if external:
+            absolute = target
+        elif target.startswith('/'):
+            absolute = target.lstrip('/')
+        else:
+            absolute = posixpath.normpath(posixpath.join(folder, target))
+        if rel_id:
+            rels[rel_id] = {'path': absolute, 'type': typ, 'external': external}
+    return rels
+
+
+def extract_pptx_content(data):
+    """Витяг тексту й посилань по слайдах, без припущень щодо макета."""
+    blocks, links = [], []
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            slides = _pptx_slide_files(archive.namelist())
+            if not slides:
+                raise ValueError('У PPTX не знайдено слайдів.')
+            for slide_no, slide_path in slides:
+                root = ET.fromstring(archive.read(slide_path))
+                # Кожен текстовий блок (shape) збираємо окремо.
+                all_shapes = root.findall(f'.//{{{_P}}}sp')
+                text_blocks = []
+                for shape in all_shapes:
+                    paragraphs = []
+                    for paragraph in shape.findall(f'.//{{{_A}}}p'):
+                        text = ''.join(t.text or '' for t in paragraph.findall(f'.//{{{_A}}}t'))
+                        if text.strip():
+                            paragraphs.append(text)
+                    if paragraphs:
+                        text_blocks.append('\n'.join(paragraphs))
+                if text_blocks:
+                    blocks.append((f'Слайд PPTX {slide_no}', '\n\n'.join(text_blocks)))
+                for rel in _pptx_relationships(archive, slide_path).values():
+                    if rel['external'] and 'hyperlink' in rel['type']:
+                        links.append((f'Слайд PPTX {slide_no}', rel['path']))
+    except (BadZipFile, ET.ParseError) as exc:
+        raise ValueError('Не вдалося відкрити PPTX: некоректний або пошкоджений файл.') from exc
+    return blocks, links
+
+
+def _pptx_visual_items(data, max_items):
+    items, notes = [], []
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            names = set(archive.namelist())
+            slides = _pptx_slide_files(names)
+            if not slides:
+                raise ValueError('У презентації PPTX не знайдено слайдів.')
+            for slide_no, slide_path in slides:
+                root = ET.fromstring(archive.read(slide_path))
+                rels = _pptx_relationships(archive, slide_path)
+                location = f'Слайд PPTX {slide_no}'
+                context = ' '.join(t.text or '' for t in root.findall(f'.//{{{_A}}}t'))[:2600]
+                if root.findall(f'.//{{{_C}}}chart'):
+                    notes.append(f'{location}: вбудовані діаграми PowerPoint як векторний макет не візуалізовано; для повної перевірки експортуйте презентацію у PDF.')
+                images_found = False
+                for blip in root.findall(f'.//{{{_A}}}blip'):
+                    ref = blip.get(f'{{{_R}}}embed')
+                    if not ref or ref not in rels:
+                        continue
+                    asset = rels[ref]['path']
+                    if asset not in names:
+                        continue
+                    ext = asset.rsplit('.', 1)[-1].lower() if '.' in asset else ''
+                    mime = {'png':'image/png', 'jpg':'image/jpeg', 'jpeg':'image/jpeg', 'webp':'image/webp'}.get(ext)
+                    if not mime:
+                        notes.append(f'{location}: зображення {asset} у форматі {ext} не підтримано; для повної перевірки експортуйте презентацію у PDF.')
+                        continue
+                    info = archive.getinfo(asset)
+                    if info.file_size > MAX_INLINE_BYTES:
+                        notes.append(f'{location}: зображення більше 3 МБ, пропущено.')
+                        continue
+                    if len(items) >= max_items:
+                        notes.append(f'PPTX: перевищено ліміт {max_items} зображень, решту пропущено.')
+                        return items, notes
+                    images_found = True
+                    items.append({'id': f'pptx-{slide_no}-{len(items)+1}',
+                                  'location': f'{location}, зображення {posixpath.basename(asset)}',
+                                  'mime_type': mime, 'data': archive.read(asset),
+                                  'context': context})
+                # Слайди, зібрані зі стандартних фігур PowerPoint, не є
+                # растровими зображеннями; не заявляємо, що бачили їхню верстку.
+                if not images_found and root.findall(f'.//{{{_P}}}sp'):
+                    notes.append(f'{location}: текст опрацьовується, але графічні фігури й макет слайда не візуалізовано; для повної перевірки експортуйте в PDF.')
+    except (BadZipFile, ET.ParseError) as exc:
+        raise ValueError('Не вдалося витягнути графічні матеріали PPTX.') from exc
+    return items, notes

@@ -10,7 +10,7 @@ from docx import Document
 import hashlib
 import json
 from agent import build_chunks, review_chunk
-from visual_review import collect_visual_items, review_visual_item
+from visual_review import collect_visual_items, review_visual_item, extract_pptx_content
 
 import time
 from zipfile import ZipFile, BadZipFile
@@ -128,6 +128,9 @@ def extract_document(file):
                 links.append(
                     ("Гіперпосилання DOCX", str(rel.target_ref))
                 )
+
+    elif file.name.lower().endswith(".pptx"):
+        blocks, links = extract_pptx_content(data)
 
     return blocks, links
 
@@ -266,7 +269,11 @@ def make_document(original_name, content):
     if len(content) > MAX_DOCUMENT_BYTES:
         raise ValueError(f"{original_name}: файл більший за 15 МБ.")
     name_safe = str(original_name).replace('\\', '/').lstrip('/')
-    if not name_safe.lower().endswith(('.pdf', '.docx')):
+    if not name_safe.lower().endswith(('.pdf', '.docx', '.pptx')):
+        return None
+    # macOS/архіватори додають не-документи з префіксом ._ і каталоги __MACOSX.
+    pieces = name_safe.split('/')
+    if any(part.startswith('._') or part in ('__MACOSX', '.DS_Store') for part in pieces):
         return None
     file_obj = BytesIO(content)
     file_obj.name = name_safe
@@ -287,9 +294,9 @@ def selected_documents(mode, source_files):
                 for member in members:
                     name = member.filename.replace('\\', '/')
                     # Не розпаковуємо каталоги, службові файли, шляхи виходу за межі папки.
-                    if name.startswith('/') or '..' in name.split('/') or '__MACOSX/' in name:
+                    if name.startswith('/') or '..' in name.split('/') or '__MACOSX/' in name or any(part.startswith('._') for part in name.split('/')):
                         continue
-                    if not name.lower().endswith(('.pdf', '.docx')):
+                    if not name.lower().endswith(('.pdf', '.docx', '.pptx')):
                         continue
                     if member.file_size > MAX_DOCUMENT_BYTES:
                         warnings.append(f'{name}: понад 15 МБ — пропущено.')
@@ -435,6 +442,26 @@ STATUS_MARKER = {
 }
 
 
+def review_text_with_retry(chunk, subject, grade, api_key):
+    """Transient API 5xx: up to 3 attempts with increasing delays.
+
+    We do not retry quota errors (429), authentication errors or invalid documents.
+    Successful chunks stay in session state; do not pay for them again.
+    """
+    delays = (1.5, 4.0)
+    for attempt in range(len(delays) + 1):
+        try:
+            return review_chunk(chunk, subject, grade, api_key)
+        except RuntimeError as exc:
+            message = str(exc)
+            is_transient = any(f'HTTP {code}' in message for code in (500, 502, 503, 504)) or (
+                "Не вдалося з'єднатися" in message or "з'єднатися з Gemini" in message
+            )
+            if not is_transient or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
 def render_report(review):
     grouped, language, unrecognized = group_ai_sections(review['results'])
     report = [
@@ -448,6 +475,16 @@ def render_report(review):
     st.caption(f"Текстових частин: {len(review['results'])}/{len(review['chunks'])} · "
                f"Візуальних елементів: {len(review.get('visual_results', {}))}/"
                f"{review.get('visual_total', '—')}")
+    # Не маскуємо збій Gemini під 12 експертних статусів «Не перевірено».
+    if not review['results'] and not review.get('visual_results'):
+        message = ('Експертизу цього документа НЕ проведено. '
+                   'Немає жодної успішної відповіді Gemini. '
+                   'Причина зазначена вище; після усунення помилки натисніть загальну кнопку повторно.')
+        st.error(message)
+        report.append('**Статус документа:** Помилка аналізу — експертизу не проведено.')
+        for error in dict.fromkeys(review.get('errors', [])):
+            report.append(f'- Технічна помилка: {error}')
+        return '\n\n'.join(report)
     if not review.get('text_complete') or not review.get('visual_complete'):
         st.warning('Експертиза не повністю завершена. Показано наявні результати; '
                    'для продовження можна повторно натиснути загальну кнопку.')
@@ -510,7 +547,7 @@ def render_report(review):
 
 
 st.title('Аналіз навчальних посібників')
-st.caption('Один запуск — мовна, науково-педагогічна та візуальна експертиза кожного документа')
+st.caption('Один запуск — мовна, науково-педагогічна та візуальна експертиза PDF, DOCX і презентацій PPTX')
 st.warning('Завантажуйте лише матеріали, передавання яких до Gemini API дозволено. '
            'Не завантажуйте конфіденційні документи або персональні дані.')
 st.markdown(f'Нормативне джерело: [Український правопис (2026)]({PRAVOPYS_URL})')
@@ -526,13 +563,13 @@ kind = st.selectbox('Тип', [
 st.header('2. Завантаження матеріалів')
 mode = st.radio('Спосіб завантаження', ['Окремі файли', 'Папка', 'ZIP-архів'], horizontal=True)
 if mode == 'Папка':
-    uploads = st.file_uploader('Оберіть папку з PDF і DOCX',
-                               type=['pdf', 'docx'], accept_multiple_files='directory',
+    uploads = st.file_uploader('Оберіть папку з PDF, DOCX і PPTX',
+                               type=['pdf', 'docx', 'pptx'], accept_multiple_files='directory',
                                key='folder_upload')
 elif mode == 'ZIP-архів':
-    uploads = st.file_uploader('Завантажте ZIP із PDF і DOCX', type=['zip'], key='zip_upload')
+    uploads = st.file_uploader('Завантажте ZIP із PDF, DOCX і PPTX', type=['zip'], key='zip_upload')
 else:
-    uploads = st.file_uploader('Один або кілька PDF/DOCX', type=['pdf', 'docx'],
+    uploads = st.file_uploader('Один або кілька PDF/DOCX/PPTX', type=['pdf', 'docx', 'pptx'],
                                accept_multiple_files=True, key='files_upload')
 
 try:
@@ -562,6 +599,7 @@ if st.button('Розпочати / продовжити повну експер�
         st.error('У Streamlit Secrets не налаштовано GEMINI_API_KEY.')
     else:
         visual_calls = 0
+        run_had_errors = False
         overall = st.progress(0, text='Підготовка комплексної експертизи…')
         for index, doc in enumerate(documents):
             key = active_keys[index]
@@ -580,13 +618,14 @@ if st.button('Розпочати / продовжити повну експер�
                         'errors': [],
                     }
                     st.session_state.batch_reviews[key] = review
+                review['errors'] = []  # Попередні тимчасові помилки не дублюємо після успішного продовження.
                 st.info(f'Опрацьовується: {doc["name"]}')
                 # Текстові частини: зберігаємо кожну успішну відповідь.
                 for chunk in review['chunks']:
                     ckey = str(chunk['number'])
                     if ckey in review['results']:
                         continue
-                    result = review_chunk(chunk, subject, grade, api_key)
+                    result = review_text_with_retry(chunk, subject, grade, api_key)
                     review['results'][ckey] = {
                         'location': chunk['location'],
                         'answer': result['answer'], 'model': result.get('model', ''),
@@ -612,7 +651,7 @@ if st.button('Розпочати / продовжити повну експер�
                     visual_calls += 1
                 review['visual_complete'] = (
                     len(review['visual_results']) == len(visual_items)
-                    and not any('пропущено' in n.lower() or 'не підтримано' in n.lower()
+                    and not any('пропущено' in n.lower() or 'не підтримано' in n.lower() or 'не візуалізовано' in n.lower()
                                 for n in notes)
                 )
                 if not visual_items:
@@ -623,13 +662,21 @@ if st.button('Розпочати / продовжити повну експер�
                 review = st.session_state.batch_reviews.get(key)
                 if review is not None:
                     review['errors'].append(f'{type(exc).__name__}: {exc}')
+                run_had_errors = True
                 st.error(f'{doc["name"]}: {exc}')
                 # Квоти API діють на всі файли — не продовжуємо пакет після HTTP 429.
-                if '429' in str(exc):
+                if '429' in str(exc) or '503' in str(exc):
                     break
             overall.progress((index + 1) / len(documents),
                              text=f'Оброблено файлів: {index + 1}/{len(documents)}')
-        st.success('Запуск завершено. Нижче наведено наявні результати кожного документа.')
+        if run_had_errors:
+            st.warning('Частину документів не перевірено через помилки API або файлів. '
+                       'Успішні результати збережено. Для продовження натисніть кнопку повторно.')
+        elif all(st.session_state.batch_reviews.get(k, {}).get('text_complete') and
+                 st.session_state.batch_reviews.get(k, {}).get('visual_complete') for k in active_keys):
+            st.success('Комплексну експертизу пакета завершено.')
+        else:
+            st.warning('Опрацювання завершено частково. Неперевірені частини можна продовжити.')
 
 st.header('4. Зведені результати')
 if documents:
