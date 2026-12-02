@@ -746,11 +746,16 @@ def review_chunk(
 
         rule_parts = []
 
+        
         for rule in rules:
             rule_parts.append(
-                f"Сторінка PDF {rule['page']}:\n"
+                f"Український правопис (2026)\n"
+                f"Параграф: § {rule['paragraph']}\n"
+                f"Сторінка PDF: {rule['page']}\n"
+                f"Текст нормативного положення:\n"
                 f"{rule['text'][:1800]}"
             )
+
 
         normative_text = "\n\n".join(rule_parts)
 
