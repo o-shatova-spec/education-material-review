@@ -1,6 +1,8 @@
 
 import json
 import re
+import pymupdf
+from functools import lru_cache
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -30,6 +32,48 @@ def load_instructions():
 
     return instructions
 
+
+
+# ==========================================
+# НОРМАТИВНА БАЗА: УКРАЇНСЬКИЙ ПРАВОПИС 2026
+# ==========================================
+
+PRAVOPYS_FILE = (
+    Path(__file__).resolve().parent
+    / "sdm-ukrayinskii-pravopis-vidannia.pdf"
+)
+
+
+@lru_cache(maxsize=1)
+def load_pravopys_pages():
+    """Зчитати офіційний Правопис зі збереженням
+    номерів сторінок для нормативних посилань.
+    """
+
+    if not PRAVOPYS_FILE.is_file():
+        raise FileNotFoundError(
+            "Не знайдено PDF Українського правопису 2026"
+        )
+
+    pages = []
+
+    with pymupdf.open(PRAVOPYS_FILE) as pdf:
+        for page_number, page in enumerate(pdf, 1):
+            text = page.get_text("text").strip()
+
+            if text:
+                pages.append({
+                    "page": page_number,
+                    "text": text
+                })
+
+    if not pages:
+        raise ValueError(
+            "Не вдалося витягнути текст Правопису"
+        )
+
+    return pages
+    
 
 def _split_large_block(label, text, max_chars):
     """Розбити блок на шматки без пропуску слів;
