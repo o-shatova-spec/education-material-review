@@ -456,46 +456,137 @@ if file is not None:
 
         if completed:
 
+            # Групуємо результати всіх чанків за напрямами експертизи.
+            criteria = [
+                "Логіко-семантична експертиза",
+                "Наукова та фактологічна експертиза",
+                "Педагогічна та методична експертиза",
+                "Нормативна експертиза",
+                "Антидискримінаційна експертиза",
+                "Психологічна та вікова експертиза",
+                "Інклюзивність та доступність",
+                "Візуальна та графічна експертиза",
+                "Академічна доброчесність та джерела",
+                "Безпечність навчальної діяльності",
+                "Цифрові та інтерактивні ресурси",
+                "Підсумкова комплексна оцінка",
+            ]
+            grouped = {index: [] for index in range(1, 13)}
+            language_parts = []
+            section_pattern = re.compile(
+                r"^\s*(\d{1,2})\.\s+[^:\n]{4,110}:\s*(.*)$"
+            )
+
+            for number in sorted(results, key=lambda value: int(value)):
+                result = results[number]
+                answer = result["answer"]
+                location = result["location"]
+                # Відокремлюємо мовну експертизу від немовної.
+                parts = re.split(
+                    r"(?m)^## Мовна експертиза\s*$",
+                    answer, maxsplit=1,
+                )
+                main_text = parts[0]
+                if len(parts) == 2:
+                    language_parts.append((location, parts[1].strip()))
+
+                current = None
+                for line in main_text.splitlines():
+                    match = section_pattern.match(line)
+                    if match and 1 <= int(match.group(1)) <= 12:
+                        current = int(match.group(1))
+                        grouped[current].append([location, match.group(2).strip()])
+                    elif current is not None and line.strip():
+                        old_location, old_text = grouped[current][-1]
+                        grouped[current][-1] = (
+                            old_location, old_text + "\n" + line.strip()
+                        )
+
+            def category_status(entries):
+                """Консервативний статус за текстом, не нормативний висновок."""
+                if not entries:
+                    return "Не перевірено"
+                texts = [text.lower() for _, text in entries]
+                explicit_issue = re.compile(
+                    r"(?<!не )виявлено (?:суттєв\w* |фактичн\w* |"
+                    r"груб\w* |мовн\w* )?(?:помилк\w*|недолік|"
+                    r"порушенн\w*|невідповідн\w*)|"
+                    r"(?:містить|наявна|наявні) (?:помилк\w*|"
+                    r"порушенн\w*|невідповідн\w*)"
+                )
+                if any(explicit_issue.search(text) for text in texts):
+                    return "Виявлено"
+                if all(
+                    "не перевірено" in text or "не проведено" in text
+                    for text in texts
+                ):
+                    return "Не перевірено"
+                if any(
+                    "потребує" in text or "рекомендовано перевірити" in text
+                    or "не проведено" in text or "не перевірено" in text
+                    for text in texts
+                ):
+                    return "Потребує перевірки"
+                if all(
+                    "не виявлено" in text or "зауважень немає" in text
+                    for text in texts
+                ):
+                    return "Не виявлено"
+                return "Потребує перевірки"
+
+            status_icons = {
+                "Виявлено": "🔴",
+                "Не виявлено": "🟢",
+                "Потребує перевірки": "🟠",
+                "Не перевірено": "⚪",
+            }
             report_parts = [
-                "# Результати попередньої "
-                "експертизи навчального посібника",
+                "# Результати попередньої експертизи навчального посібника",
                 f"**Назва:** {name or file.name}",
                 f"**Предмет:** {review['subject']}",
                 f"**Клас:** {review['grade']}",
-                "",
-                "## Виявлені зауваження",
-                ""
+                "*Статуси встановлено попередньо за текстом відповідей ШІ.*",
             ]
 
-            for number in sorted(
-                results,
-                key=lambda value: int(value)
-            ):
-
-                result = results[number]
-
+            st.subheader("Зведені результати експертизи")
+            for index, title in enumerate(criteria, 1):
+                entries = grouped[index]
+                status_text = category_status(entries)
+                marker = status_icons[status_text]
                 report_parts.append(
-                    f"### Місце: {result['location']}"
+                    f"## {title} — {marker} {status_text}"
                 )
+                with st.expander(f"{marker} {title} — {status_text}"):
+                    if not entries:
+                        st.write("У відповідях ШІ немає даних за цим напрямом.")
+                        report_parts.append("Даних за напрямом немає.")
+                    else:
+                        for location, description in entries:
+                            st.caption(location)
+                            st.markdown(description)
+                            report_parts.append(
+                                f"**Місце:** {location}\n\n{description}"
+                            )
 
-                report_parts.append(
-                    result["answer"]
-                )
-
-                report_parts.append("")
+            report_parts.append("## Мовна експертиза")
+            with st.expander("📝 Мовна експертиза — усі сторінки"):
+                if language_parts:
+                    for location, description in language_parts:
+                        st.caption(location)
+                        st.markdown(description)
+                        report_parts.append(
+                            f"**Місце:** {location}\n\n{description}"
+                        )
+                else:
+                    st.write("Результатів мовного аналізу немає.")
+                    report_parts.append("Результатів мовного аналізу немає.")
 
             report_parts.extend([
                 "---",
-                "*Результат є попереднім "
-                "ШІ-аналізом і потребує "
-                "експертної перевірки.*"
+                "*Результат є попереднім ШІ-аналізом і потребує "
+                "експертної перевірки.*",
             ])
-
             full_report = "\n\n".join(report_parts)
-
-            st.subheader("Результати експертизи")
-
-            st.markdown(full_report)
 
             st.download_button(
                 "Завантажити повний звіт",

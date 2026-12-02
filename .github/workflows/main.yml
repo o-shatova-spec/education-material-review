@@ -1,0 +1,35 @@
+
+name: Test Ukrainian Pravopys 2026
+
+on:
+  push:
+    branches:
+      - feature-pravopys-2026
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-pravopys:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get repository files
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Check Python syntax
+        run: python -m py_compile agent.py test_pravopys.py
+
+      - name: Run Pravopys tests
+        run: python -m unittest test_pravopys -v
