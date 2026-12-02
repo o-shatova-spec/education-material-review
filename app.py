@@ -10,7 +10,7 @@ from docx import Document
 import hashlib
 import json
 from agent import build_chunks, review_chunk
-from visual_review import collect_visual_items, review_visual_item, extract_pptx_content
+from visual_review import collect_visual_items, review_visual_item, review_visual_batch, extract_pptx_content
 
 import time
 from zipfile import ZipFile, BadZipFile
@@ -442,7 +442,7 @@ STATUS_MARKER = {
 }
 
 
-def review_text_with_retry(chunk, subject, grade, api_key):
+def review_text_with_retry(chunk, subject, grade, api_key, notify=None):
     """Transient API 5xx: up to 3 attempts with increasing delays.
 
     We do not retry quota errors (429), authentication errors or invalid documents.
@@ -450,15 +450,24 @@ def review_text_with_retry(chunk, subject, grade, api_key):
     """
     delays = (1.5, 4.0)
     for attempt in range(len(delays) + 1):
+        if notify:
+            notify('request', attempt + 1, len(delays) + 1, None)
         try:
-            return review_chunk(chunk, subject, grade, api_key)
+            answer = review_chunk(chunk, subject, grade, api_key)
+            if notify:
+                notify('success', attempt + 1, len(delays) + 1, None)
+            return answer
         except RuntimeError as exc:
             message = str(exc)
             is_transient = any(f'HTTP {code}' in message for code in (500, 502, 503, 504)) or (
                 "Не вдалося з'єднатися" in message or "з'єднатися з Gemini" in message
             )
             if not is_transient or attempt == len(delays):
+                if notify:
+                    notify('failed', attempt + 1, len(delays) + 1, message)
                 raise
+            if notify:
+                notify('retry', attempt + 1, len(delays) + 1, message)
             time.sleep(delays[attempt])
 
 
@@ -596,87 +605,193 @@ if st.button('Розпочати / продовжити повну експер�
              type='primary', disabled=not documents):
     api_key = st.secrets.get('GEMINI_API_KEY')
     if not api_key:
-        st.error('У Streamlit Secrets не налаштовано GEMINI_API_KEY.')
+        st.error('У Streamlit Secrets не налаштовано GEMINI_API_KEY. Запити не виконувалися.')
     else:
         visual_calls = 0
         run_had_errors = False
-        overall = st.progress(0, text='Підготовка комплексної експертизи…')
-        for index, doc in enumerate(documents):
-            key = active_keys[index]
-            try:
-                review = st.session_state.batch_reviews.get(key)
-                if review is None:
-                    blocks, links = extract_document(doc['file'])
-                    chunks = build_chunks(blocks)
-                    findings, _ = analyze(blocks, links)
-                    review = {
-                        'name': doc['name'], 'subject': subject, 'grade': grade,
-                        'kind': kind, 'chunks': chunks, 'results': {},
-                        'heuristic_findings': findings,
-                        'visual_results': {}, 'visual_notes': [], 'visual_total': 0,
-                        'text_complete': False, 'visual_complete': False,
-                        'errors': [],
-                    }
-                    st.session_state.batch_reviews[key] = review
-                review['errors'] = []  # Попередні тимчасові помилки не дублюємо після успішного продовження.
-                st.info(f'Опрацьовується: {doc["name"]}')
-                # Текстові частини: зберігаємо кожну успішну відповідь.
-                for chunk in review['chunks']:
-                    ckey = str(chunk['number'])
-                    if ckey in review['results']:
-                        continue
-                    result = review_text_with_retry(chunk, subject, grade, api_key)
-                    review['results'][ckey] = {
-                        'location': chunk['location'],
-                        'answer': result['answer'], 'model': result.get('model', ''),
-                    }
-                review['text_complete'] = len(review['results']) == len(review['chunks'])
-                if not review['chunks']:
-                    review['errors'].append('Текст не витягнуто; можливо, це сканований PDF.')
+        run_started = time.monotonic()
+        total_documents = len(documents)
+        overall = st.progress(0.0, text=f'Пакет: 0/{total_documents} документів завершено')
 
-                # Текст і зображення запускаються одним натисканням.
-                # Зберігаємо кожен завершений візуальний результат.
-                visual_items, notes = collect_visual_items(doc['file'])
-                review['visual_total'] = len(visual_items)
-                review['visual_notes'] = notes
-                for item in visual_items:
-                    if item['id'] in review['visual_results']:
-                        continue
-                    if visual_calls >= MAX_VISUAL_PER_CLICK:
+        # Журнал залишається на екрані після закінчення запуску.
+        with st.status('Експертиза запущена — підготовка документів', expanded=True) as run_status:
+            st.caption('Поки Gemini не повернув відповідь, з’єднання неможливо вважати успішним. '
+                       'Кожен HTTP-запит має тайм-аут; за тимчасової помилки будуть показані повторні спроби.')
+            event_log = st.container(height=240)
+            def log_event(label, level='info'):
+                elapsed = int(time.monotonic() - run_started)
+                timestamp = f'{elapsed // 60:02d}:{elapsed % 60:02d}'
+                with event_log:
+                    if level == 'error':
+                        st.error(f'[{timestamp}] {label}')
+                    elif level == 'warning':
+                        st.warning(f'[{timestamp}] {label}')
+                    elif level == 'success':
+                        st.success(f'[{timestamp}] {label}')
+                    else:
+                        st.write(f'[{timestamp}] {label}')
+
+            for index, doc in enumerate(documents):
+                key = active_keys[index]
+                document_started = time.monotonic()
+                doc_no = index + 1
+                filename = doc['name']
+                run_status.update(label=f'Документ {doc_no}/{total_documents}: {filename}', state='running')
+                log_event(f'Розпочато документ {doc_no}/{total_documents}: {filename}')
+                current_stage = st.empty()
+                document_progress = st.progress(0.0, text='Підготовка документа…')
+
+                def update_document(fraction, label):
+                    # Оціночна частка роботи одного документа, НЕ показник стану сервера Gemini.
+                    fraction = min(max(float(fraction), 0.0), 1.0)
+                    document_progress.progress(fraction, text=label)
+                    current_stage.info(label)
+                    overall.progress((index + fraction) / total_documents,
+                                     text=f'Пакет: документ {doc_no}/{total_documents} · {int(fraction * 100)}% етапів')
+
+                try:
+                    update_document(0.02, 'Читання документа та підготовка тексту…')
+                    review = st.session_state.batch_reviews.get(key)
+                    if review is None:
+                        blocks, links = extract_document(doc['file'])
+                        chunks = build_chunks(blocks)
+                        findings, _ = analyze(blocks, links)
+                        review = {
+                            'name': filename, 'subject': subject, 'grade': grade,
+                            'kind': kind, 'chunks': chunks, 'results': {},
+                            'heuristic_findings': findings,
+                            'visual_results': {}, 'visual_notes': [], 'visual_total': 0,
+                            'text_complete': False, 'visual_complete': False,
+                            'errors': [],
+                        }
+                        st.session_state.batch_reviews[key] = review
+                    review['errors'] = []
+                    total_text = len(review['chunks'])
+                    total_saved = len(review['results'])
+                    log_event(f'Текст: {total_saved}/{total_text} частин уже збережено.')
+
+                    def text_notice(event, attempt, maximum, error):
+                        if event == 'request':
+                            label = (f'Очікування Gemini: текстова частина {chunk_no}/{total_text}, '
+                                     f'спроба {attempt}/{maximum}…')
+                            update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)), label)
+                            log_event(label)
+                        elif event == 'retry':
+                            log_event(f'Gemini не відповів успішно ({error}). '
+                                      f'Повторна спроба {attempt + 1}/{maximum} після паузи.', 'warning')
+                        elif event == 'failed':
+                            log_event(f'Запит до Gemini не завершився: {error}', 'error')
+                        elif event == 'success':
+                            log_event(f'Gemini відповів на текстову частину {chunk_no}/{total_text}.', 'success')
+
+                    for chunk in review['chunks']:
+                        ckey = str(chunk['number'])
+                        chunk_no = chunk['number']
+                        if ckey in review['results']:
+                            continue
+                        result = review_text_with_retry(chunk, subject, grade, api_key, notify=text_notice)
+                        review['results'][ckey] = {
+                            'location': chunk['location'],
+                            'answer': result['answer'], 'model': result.get('model', ''),
+                        }
+                        update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)),
+                                        f'Текст перевірено: {len(review["results"])}/{total_text} частин')
+                    review['text_complete'] = len(review['results']) == total_text
+                    if not review['chunks']:
+                        review['errors'].append('Текст не витягнуто; можливо, це сканований PDF.')
+                        log_event('Текст із документа не витягнуто; перевіряємо можливість візуального аналізу.', 'warning')
+
+                    update_document(0.65, 'Підготовка зображень, графіків і слайдів…')
+                    visual_items, notes = collect_visual_items(doc['file'])
+                    review['visual_total'] = len(visual_items)
+                    review['visual_notes'] = notes
+                    total_visual = len(visual_items)
+                    log_event(f'Візуальні об’єкти: {len(review["visual_results"])}/{total_visual} уже перевірено.')
+
+                    def visual_notice(event, attempt, maximum, error):
+                        if event == 'request':
+                            label = (f'Очікування Gemini: візуальний пакет до об’єкта '
+                                     f'{visual_no}/{total_visual}, спроба {attempt}/{maximum}…')
+                            update_document(0.65 + 0.30 * (len(review['visual_results']) / max(total_visual, 1)), label)
+                            log_event(label)
+                        elif event == 'retry':
+                            log_event(f'Помилка Gemini ({error}). '
+                                      f'Повторна спроба {attempt + 1}/{maximum} після паузи.', 'warning')
+                        elif event == 'failed':
+                            log_event(f'Візуальний аналіз не завершився: {error}', 'error')
+                        elif event == 'success':
+                            log_event(f'Gemini відповів на візуальний пакет (до {visual_no}/{total_visual}).', 'success')
+
+                    # Групуємо ще не перевірені зображення по два: менше HTTP-запитів
+                    # без вилучення жодного зображення чи змішування висновків.
+                    remaining = [item for item in visual_items
+                                 if item['id'] not in review['visual_results']]
+                    for offset in range(0, len(remaining), 2):
+                        remaining_budget = MAX_VISUAL_PER_CLICK - visual_calls
+                        if remaining_budget <= 0:
+                            log_event('Досягнуто обмеження на кількість візуальних об’єктів за запуск.', 'warning')
+                            break
+                        batch = remaining[offset:offset + min(2, remaining_budget)]
+                        visual_no = min(total_visual,
+                                        len(review['visual_results']) + len(batch))
+                        log_event(f'Візуальний пакет: {len(batch)} зображення; '
+                                  f'перевірено {len(review["visual_results"])}/{total_visual}.')
+                        batch_results = review_visual_batch(
+                            batch, subject, grade, api_key, notify=visual_notice
+                        )
+                        for item in batch:
+                            review['visual_results'][item['id']] = {
+                                'location': item['location'], **batch_results[item['id']],
+                            }
+                        visual_calls += len(batch)
+                        update_document(0.65 + 0.30 * (len(review['visual_results']) / max(total_visual, 1)),
+                                        f'Зображення перевірено: {len(review["visual_results"])}/{total_visual}')
+
+                    review['visual_complete'] = (
+                        len(review['visual_results']) == len(visual_items)
+                        and not any('пропущено' in n.lower() or 'не підтримано' in n.lower()
+                                    or 'не візуалізовано' in n.lower() for n in notes)
+                    )
+                    if not visual_items:
+                        review['visual_complete'] = False
+                    if not review['visual_complete'] and len(review['visual_results']) < len(visual_items):
+                        review['errors'].append('Візуальна експертиза не завершена; можна продовжити наступним запуском.')
+                    update_document(1.0, 'Формування підсумку для документа…')
+                    log_event(f'Документ {doc_no}: текст {len(review["results"])}/{total_text}; '
+                              f'зображення {len(review["visual_results"])}/{total_visual}.', 'success')
+                except Exception as exc:
+                    review = st.session_state.batch_reviews.get(key)
+                    if review is not None:
+                        review['errors'].append(f'{type(exc).__name__}: {exc}')
+                    run_had_errors = True
+                    log_event(f'Помилка для {filename}: {type(exc).__name__}: {exc}', 'error')
+                    current_stage.error(f'Документ призупинено: {exc}')
+                    if '429' in str(exc) or '503' in str(exc):
+                        log_event('Пакет призупинено через помилку Gemini; '
+                                  'успішні частини збережено.', 'warning')
                         break
-                    visual_result = review_visual_item(item, subject, grade, api_key)
-                    review['visual_results'][item['id']] = {
-                        'location': item['location'], **visual_result,
-                    }
-                    visual_calls += 1
-                review['visual_complete'] = (
-                    len(review['visual_results']) == len(visual_items)
-                    and not any('пропущено' in n.lower() or 'не підтримано' in n.lower() or 'не візуалізовано' in n.lower()
-                                for n in notes)
-                )
-                if not visual_items:
-                    review['visual_complete'] = False  # Не заявляємо про виконану візуальну експертизу.
-                if not review['visual_complete'] and len(review['visual_results']) < len(visual_items):
-                    review['errors'].append('Візуальна експертиза не завершена; можна продовжити наступним запуском.')
-            except Exception as exc:
-                review = st.session_state.batch_reviews.get(key)
-                if review is not None:
-                    review['errors'].append(f'{type(exc).__name__}: {exc}')
-                run_had_errors = True
-                st.error(f'{doc["name"]}: {exc}')
-                # Квоти API діють на всі файли — не продовжуємо пакет після HTTP 429.
-                if '429' in str(exc) or '503' in str(exc):
-                    break
-            overall.progress((index + 1) / len(documents),
-                             text=f'Оброблено файлів: {index + 1}/{len(documents)}')
-        if run_had_errors:
-            st.warning('Частину документів не перевірено через помилки API або файлів. '
-                       'Успішні результати збережено. Для продовження натисніть кнопку повторно.')
-        elif all(st.session_state.batch_reviews.get(k, {}).get('text_complete') and
-                 st.session_state.batch_reviews.get(k, {}).get('visual_complete') for k in active_keys):
-            st.success('Комплексну експертизу пакета завершено.')
-        else:
-            st.warning('Опрацювання завершено частково. Неперевірені частини можна продовжити.')
+                finally:
+                    elapsed_doc = int(time.monotonic() - document_started)
+                    log_event(f'Час обробки документа: {elapsed_doc} с.')
+
+            all_complete = all(
+                st.session_state.batch_reviews.get(k, {}).get('text_complete') and
+                st.session_state.batch_reviews.get(k, {}).get('visual_complete')
+                for k in active_keys
+            )
+            if run_had_errors:
+                run_status.update(label='Експертиза призупинена: є помилки API або файлів',
+                                  state='error', expanded=True)
+                st.warning('Показано журнал помилок. Успішні частини збережено, '
+                           'їх не потрібно перевіряти повторно.')
+            elif all_complete:
+                overall.progress(1.0, text=f'Пакет завершено: {total_documents}/{total_documents}')
+                run_status.update(label='Комплексну експертизу пакета завершено',
+                                  state='complete', expanded=False)
+            else:
+                run_status.update(label='Пакет опрацьовано частково', state='complete', expanded=True)
+                st.warning('Частина роботи залишилася незавершеною. '
+                           'Результати збережено; можна продовжити наступним запуском.')
 
 st.header('4. Зведені результати')
 if documents:
