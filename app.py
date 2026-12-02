@@ -10,6 +10,7 @@ from docx import Document
 import hashlib
 import json
 from agent import build_chunks, review_chunk
+from visual_review import collect_visual_items, review_visual_item
 
 import time
 
@@ -455,6 +456,54 @@ if file is not None:
         )
 
         if completed:
+            st.markdown("### Візуальна експертиза")
+            st.caption(
+                "Окремий аналіз карт, схем, графіків, ілюстрацій і макета. "
+                "PDF перевіряється за зображеннями сторінок; "
+                "DOCX — за вкладеними зображеннями без точної прив’язки до сторінок. "
+                "Кожне зображення/сторінка — окремий запит до Gemini."
+            )
+            visual_results = review.setdefault("visual_results", {})
+            visual_notes = review.setdefault("visual_notes", [])
+            if st.button("Перевірити зображення (до 8 за запуск)", key="run_visual"):
+                api_key_visual = st.secrets.get("GEMINI_API_KEY")
+                if not api_key_visual:
+                    st.error("Немає ключа GEMINI_API_KEY у Streamlit Secrets.")
+                else:
+                    try:
+                        visual_items, notes = collect_visual_items(file)
+                        review["visual_notes"] = notes
+                        review["visual_total"] = len(visual_items)
+                        todo = [i for i in visual_items if i["id"] not in visual_results]
+                        if not visual_items:
+                            st.info("Підтримуваних зображень для аналізу не знайдено.")
+                        elif not todo:
+                            st.success("Усі доступні зображення вже перевірено.")
+                        else:
+                            progress_vis = st.progress(0, text="Аналіз зображень…")
+                            for index_vis, visual_item in enumerate(todo[:8], 1):
+                                result_vis = review_visual_item(
+                                    visual_item, review["subject"], review["grade"], api_key_visual
+                                )
+                                visual_results[visual_item["id"]] = {
+                                    "location": visual_item["location"], **result_vis
+                                }
+                                progress_vis.progress(
+                                    index_vis / min(8, len(todo)),
+                                    text=f"Перевірено {len(visual_results)} із {len(visual_items)}"
+                                )
+                            review["visual_complete"] = (
+                                len(visual_results) == len(visual_items)
+                                and not any("пропущено" in n.lower() or "не підтримано" in n.lower()
+                                            for n in notes)
+                            )
+                            if len(visual_results) < len(visual_items):
+                                st.info("Для решти зображень натисніть цю кнопку повторно.")
+                            else:
+                                st.success("Візуальну експертизу доступних зображень завершено.")
+                    except Exception as exc:
+                        st.error(f"Візуальний аналіз не завершено: {exc}")
+                        st.info("Уже отримані результати збережені. Можна натиснути кнопку ще раз.")
 
             # Групуємо відповіді за НАЗВАМИ розділів, а не за їхнім
             # порядковим номером: Gemini може додати вступні розділи.
@@ -592,12 +641,66 @@ if file is not None:
             for index, title in enumerate(criteria, 1):
                 entries = grouped[index]
                 status_text = category_status(entries)
+                if index == 8:
+                    # Зображення НЕ вважаємо перевіреними лише за текстом Gemini.
+                    visual_values = list(visual_results.values())
+                    if not visual_values:
+                        status_text = "Не перевірено"
+                    elif any(v.get("status") == "Виявлено" for v in visual_values):
+                        status_text = "Виявлено"
+                    elif any(v.get("status") == "Потребує перевірки" for v in visual_values):
+                        status_text = "Потребує перевірки"
+                    elif not review.get("visual_complete"):
+                        # Перевірено частину зображень: не робимо загальний позитивний висновок.
+                        status_text = "Потребує перевірки"
+                    elif all(v.get("status") == "Немає візуальних об’єктів"
+                             for v in visual_values):
+                        status_text = "Не перевірено"
+                    elif all(v.get("status") in ("Не виявлено", "Немає візуальних об’єктів")
+                             for v in visual_values):
+                        status_text = "Не виявлено"
+                    else:
+                        status_text = "Потребує перевірки"
                 marker = status_icons[status_text]
                 report_parts.append(
                     f"## {title} — {marker} {status_text}"
                 )
                 with st.expander(f"{marker} {title} — {status_text}"):
-                    if not entries:
+                    if index == 8:
+                        if not visual_results:
+                            message = "Візуальну експертизу ще не запускали."
+                            st.info(message)
+                            report_parts.append(message)
+                        else:
+                            st.caption(
+                                f"Візуально опрацьовано {len(visual_results)} "
+                                f"із {review.get('visual_total', '?')} доступних об'єктів."
+                            )
+                            for visual_result in visual_results.values():
+                                visual_location = visual_result.get("location", "Невідоме місце")
+                                visual_status = visual_result.get("status", "Потребує перевірки")
+                                visual_summary = visual_result.get("summary", "")
+                                st.markdown(f"**{visual_location} — {visual_status}**")
+                                st.write(visual_summary)
+                                report_parts.append(
+                                    f"**{visual_location} — {visual_status}**\n\n{visual_summary}"
+                                )
+                                for finding in visual_result.get("findings", []):
+                                    issue = str(finding.get("issue", ""))
+                                    recommendation = str(finding.get("recommendation", ""))
+                                    object_name = str(finding.get("object", "Візуальний об'єкт"))
+                                    st.markdown(
+                                        f"- **{object_name}:** {issue} "
+                                        f"**Рекомендація:** {recommendation}"
+                                    )
+                                    report_parts.append(
+                                        f"- **{object_name}:** {issue}. "
+                                        f"**Рекомендація:** {recommendation}"
+                                    )
+                        for note in review.get("visual_notes", []):
+                            st.warning(note)
+                            report_parts.append(f"**Обмеження:** {note}")
+                    elif not entries:
                         st.write("У відповідях ШІ немає даних за цим напрямом.")
                         report_parts.append("Даних за напрямом немає.")
                     else:
