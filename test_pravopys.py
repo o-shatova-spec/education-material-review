@@ -1,5 +1,6 @@
 
 import unittest
+import re
 from pathlib import Path
 
 from agent import (
@@ -15,14 +16,14 @@ from agent import (
 class TestPravopys2026(unittest.TestCase):
 
     def test_pdf_exists(self):
-        """Офіційний PDF додано до проєкту."""
+        """Перевірити наявність PDF Правопису."""
         self.assertTrue(
             Path(PRAVOPYS_FILE).is_file(),
             "Файл Українського правопису не знайдено."
         )
 
     def test_pdf_reading(self):
-        """PDF відкривається та містить текст."""
+        """Перевірити читання тексту PDF."""
         pages = load_pravopys_pages()
 
         self.assertGreater(
@@ -36,11 +37,11 @@ class TestPravopys2026(unittest.TestCase):
                 "правопис" in p["text"].lower()
                 for p in pages
             ),
-            "У PDF не знайдено тексту про Правопис."
+            "У PDF не знайдено тексту Правопису."
         )
 
     def test_page_numbers(self):
-        """Кожен фрагмент має номер сторінки."""
+        """Перевірити нумерацію сторінок PDF."""
         pages = load_pravopys_pages()
 
         for page in pages:
@@ -49,13 +50,13 @@ class TestPravopys2026(unittest.TestCase):
             self.assertTrue(page["text"].strip())
 
     def test_pravopys_index(self):
-        """Перевірити індексацію всіх 168 параграфів."""
+        """Перевірити індексацію 168 параграфів."""
         index = build_pravopys_index()
 
         self.assertEqual(
             set(index.keys()),
             set(range(1, 169)),
-            "Індекс має містити параграфи від 1 до 168."
+            "Індекс має містити § 1–168."
         )
 
         for number, rule in index.items():
@@ -73,11 +74,63 @@ class TestPravopys2026(unittest.TestCase):
             )
             self.assertTrue(
                 rule["text"].strip(),
-                f"Параграф {number} не містить тексту."
+                f"Параграф {number} порожній."
+            )
+
+    def test_pravopys_paragraph_boundaries(self):
+        """Перевірити початок і межі параграфів."""
+        index = build_pravopys_index()
+
+        previous_page = 0
+
+        for number in range(1, 169):
+            rule = index[number]
+            text = rule["text"]
+
+            # Початок має містити правильний номер.
+            opening = rf"^\s*§\s*{number}(?!\d)\s*\.?"
+
+            self.assertRegex(
+                text,
+                opening,
+                f"Параграф {number} має "
+                "неправильний початок."
+            )
+
+            # Сторінки не можуть іти назад.
+            self.assertGreaterEqual(
+                rule["page"],
+                previous_page,
+                f"Порушено порядок сторінок "
+                f"у параграфі {number}."
+            )
+
+            previous_page = rule["page"]
+
+            # Заголовок наступного параграфа
+            # не повинен входити до поточного.
+            if number < 168:
+                next_heading = re.compile(
+                    rf"(?m)^\s*§\s*{number + 1}"
+                    rf"(?!\d)(?:\s*\.|\s|$)"
+                )
+
+                self.assertIsNone(
+                    next_heading.search(text),
+                    f"У параграфі {number} "
+                    f"знайдено початок "
+                    f"параграфа {number + 1}."
+                )
+
+            self.assertGreater(
+                len(text),
+                20,
+                f"Параграф {number} "
+                "містить надто мало тексту."
             )
 
     def test_search_apostrophe(self):
-        """Пошук правил щодо апострофа."""
+        """Перевірити пошук правила про апостроф."""
         results = find_pravopys_rules(
             "апостроф",
             limit=5
@@ -86,7 +139,7 @@ class TestPravopys2026(unittest.TestCase):
         self.assertGreater(
             len(results),
             0,
-            "Пошук правил щодо апострофа не дав результатів."
+            "Пошук апострофа не дав результатів."
         )
 
         self.assertTrue(
@@ -94,11 +147,12 @@ class TestPravopys2026(unittest.TestCase):
                 "апостроф" in r["text"].lower()
                 for r in results
             ),
-            "У знайдених фрагментах немає правила про апостроф."
+            "У результатах немає згадки "
+            "про апостроф."
         )
 
     def test_search_punctuation(self):
-        """Пошук положень щодо пунктуації."""
+        """Перевірити пошук пунктуаційних правил."""
         results = find_pravopys_rules(
             "пунктуація кома розділові знаки",
             limit=5
@@ -107,25 +161,25 @@ class TestPravopys2026(unittest.TestCase):
         self.assertGreater(
             len(results),
             0,
-            "Не знайдено положень щодо пунктуації."
+            "Положень щодо пунктуації не знайдено."
         )
 
     def test_empty_search(self):
-        """Порожній запит не викликає помилки."""
+        """Перевірити обробку порожнього запиту."""
         self.assertEqual(
             find_pravopys_rules(""),
             []
         )
 
     def test_chunk_size_preserved(self):
-        """Збережено попередній розмір фрагментів."""
+        """Перевірити збереження розміру фрагментів."""
         self.assertEqual(
             MAX_CHARS_PER_CHUNK,
             6500
         )
 
     def test_existing_chunking(self):
-        """Поділ навчального матеріалу працює."""
+        """Перевірити попередній алгоритм поділу."""
         blocks = [
             ("Сторінка 1", "Тестовий навчальний текст.")
         ]
