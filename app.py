@@ -456,7 +456,8 @@ if file is not None:
 
         if completed:
 
-            # Групуємо результати всіх чанків за напрямами експертизи.
+            # Групуємо відповіді за НАЗВАМИ розділів, а не за їхнім
+            # порядковим номером: Gemini може додати вступні розділи.
             criteria = [
                 "Логіко-семантична експертиза",
                 "Наукова та фактологічна експертиза",
@@ -473,34 +474,73 @@ if file is not None:
             ]
             grouped = {index: [] for index in range(1, 13)}
             language_parts = []
+            unrecognized_parts = []
+
+            # Підтримуємо заголовки виду:
+            # ### 3. Логіко-семантична експертиза
+            # **3. Логіко-семантична експертиза:**
+            # 1. Логіко-семантична експертиза: текст
             section_pattern = re.compile(
-                r"^\s*(\d{1,2})\.\s+[^:\n]{4,110}:\s*(.*)$"
+                r"^\s*(?:#{1,6}\s*)?(?:\*\*)?"
+                r"(?:\d{1,2}\.\s*)?"
+                r"(?P<title>[^\n:]{4,130}?)"
+                r"(?:\*\*)?\s*(?::\s*(?P<inline>.*))?$"
             )
+
+            def normalize_heading(value):
+                value = re.sub(r"[\*_`#]", "", value).strip()
+                value = re.sub(r"\s+", " ", value)
+                return value.lower().rstrip(" :.")
+
+            heading_to_index = {
+                normalize_heading(title): idx
+                for idx, title in enumerate(criteria, 1)
+            }
+            heading_to_index.update({
+                "цифрові та інтерактивні навчальні ресурси": 11,
+                "академічна доброчесність та використання джерел": 9,
+            })
+            language_heading = "мовна експертиза"
 
             for number in sorted(results, key=lambda value: int(value)):
                 result = results[number]
                 answer = result["answer"]
                 location = result["location"]
-                # Відокремлюємо мовну експертизу від немовної.
-                parts = re.split(
-                    r"(?m)^## Мовна експертиза\s*$",
-                    answer, maxsplit=1,
-                )
-                main_text = parts[0]
-                if len(parts) == 2:
-                    language_parts.append((location, parts[1].strip()))
-
                 current = None
-                for line in main_text.splitlines():
+                collected = []
+                recognized_any = False
+
+                def save_section():
+                    if current is None:
+                        return
+                    description = "\n".join(collected).strip()
+                    if current == "language":
+                        language_parts.append((location, description))
+                    else:
+                        grouped[current].append((location, description))
+
+                for line in answer.splitlines():
                     match = section_pattern.match(line)
-                    if match and 1 <= int(match.group(1)) <= 12:
-                        current = int(match.group(1))
-                        grouped[current].append([location, match.group(2).strip()])
-                    elif current is not None and line.strip():
-                        old_location, old_text = grouped[current][-1]
-                        grouped[current][-1] = (
-                            old_location, old_text + "\n" + line.strip()
-                        )
+                    section_id = None
+                    inline_text = ""
+                    if match:
+                        title = normalize_heading(match.group("title"))
+                        if title == language_heading:
+                            section_id = "language"
+                        else:
+                            section_id = heading_to_index.get(title)
+                        inline_text = (match.group("inline") or "").strip()
+
+                    if section_id is not None:
+                        save_section()
+                        current = section_id
+                        collected = [inline_text] if inline_text else []
+                        recognized_any = True
+                    elif current is not None:
+                        collected.append(line)
+                save_section()
+                if not recognized_any:
+                    unrecognized_parts.append((location, answer))
 
             def category_status(entries):
                 """Консервативний статус за текстом, не нормативний висновок."""
@@ -567,6 +607,20 @@ if file is not None:
                             report_parts.append(
                                 f"**Місце:** {location}\n\n{description}"
                             )
+
+            if unrecognized_parts:
+                st.warning(
+                    "Частину відповідей ШІ не вдалося розподілити за "
+                    "критеріями. Оригінальний текст збережено нижче."
+                )
+                report_parts.append("## Нерозпізнані відповіді ШІ")
+                with st.expander("Нерозпізнані відповіді — перевірити"):
+                    for location, original in unrecognized_parts:
+                        st.caption(location)
+                        st.markdown(original)
+                        report_parts.append(
+                            f"**Місце:** {location}\n\n{original}"
+                        )
 
             report_parts.append("## Мовна експертиза")
             with st.expander("📝 Мовна експертиза — усі сторінки"):
