@@ -364,10 +364,17 @@ def find_pravopys_rules(query, limit=5):
             if number == 138:
                 score += 60
 
-        # Не підвищуємо автоматично § 7
         # для всіх випадків з апострофом:
         # застосовність залежить від слова.
 
+        # Для визначених випадків іншомовного
+        # апострофа не пропонуємо загальний § 7.
+        if (
+            "foreign_apostrophe" in active_categories
+            and number == 7
+        ):
+            continue
+        
         if score <= 0:
             continue
 
