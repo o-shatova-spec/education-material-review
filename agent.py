@@ -75,59 +75,118 @@ def load_pravopys_pages():
     return pages
 
 
+
 def find_pravopys_rules(query, limit=5):
-    """Знайти можливі релевантні фрагменти
-    Українського правопису 2026 року.
+    """Пошук положень Правопису 2026
+    за описом можливої мовної помилки.
     """
 
     if not query or not query.strip():
         return []
 
-    words = set(
+    # Тематичні поняття для пошуку.
+    topics = {
+        "апостроф": [
+            "апостроф", "після префікса",
+            "твердий знак",
+        ],
+        "м'який знак": [
+            "м'який знак", "знак м'якшення",
+        ],
+        "дефіс": [
+            "дефіс", "через дефіс",
+            "складні слова",
+        ],
+        "разом окремо": [
+            "разом", "окремо", "написання слів",
+        ],
+        "велика літера": [
+            "велика літера", "власні назви",
+            "назви установ",
+        ],
+        "відмінювання": [
+            "відмінювання", "відмінок",
+            "закінчення", "родовий відмінок",
+        ],
+        "пунктуація": [
+            "розділові знаки", "кома",
+            "тире", "двокрапка", "крапка з комою",
+        ],
+    }
+
+    query_lower = query.lower()
+
+    search_terms = set(
         re.findall(
-            r"[а-щьюяєіїґ]{4,}",
-            query.lower()
+            r"[а-щьюяєіїґ]{3,}",
+            query_lower
         )
     )
 
-    if not words:
-        return []
+    for topic, expressions in topics.items():
+        if (
+            topic in query_lower
+            or any(
+                expression in query_lower
+                for expression in expressions
+            )
+        ):
+            for expression in expressions:
+                search_terms.update(
+                    re.findall(
+                        r"[а-щьюяєіїґ]{3,}",
+                        expression
+                    )
+                )
 
     results = []
 
     for page in load_pravopys_pages():
-        page_number = page["page"]
-
-        # Пропускаємо титульні сторінки,
-        # зміст та службові розділи.
-        if page_number < 18 or page_number > 213:
-            continue
-
         text = page["text"]
 
+        # Розбиваємо сторінку на фрагменти.
         paragraphs = re.split(
             r"\n\s*\n",
             text
         )
 
         for paragraph in paragraphs:
-            if len(paragraph.strip()) < 50:
+            paragraph = paragraph.strip()
+
+            if len(paragraph) < 40:
                 continue
+
+            paragraph_lower = paragraph.lower()
 
             paragraph_words = set(
                 re.findall(
-                    r"[а-щьюяєіїґ]{4,}",
-                    paragraph.lower()
+                    r"[а-щьюяєіїґ]{3,}",
+                    paragraph_lower
                 )
             )
 
-            score = len(words & paragraph_words)
+            score = len(
+                search_terms & paragraph_words
+            )
+
+            # Додаткова вага для точних
+            # тематичних словосполучень.
+            for topic, expressions in topics.items():
+                if (
+                    topic in query_lower
+                    or topic.replace(
+                        " ", ""
+                    ) in query_lower.replace(" ", "")
+                ):
+                    for expression in expressions:
+                        if expression in paragraph_lower:
+                            score += 3
 
             if score > 0:
                 results.append({
-                    "page": page_number,
-                    "text": paragraph.strip(),
-                    "score": score
+                    "page": page["page"],
+                    "text": paragraph,
+                    "score": score,
                 })
 
     results.sort(
