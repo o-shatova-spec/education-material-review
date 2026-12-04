@@ -851,6 +851,39 @@ if st.button('Розпочати / продовжити повну експер�
                         st.success(f'[{timestamp}] {label}')
                     else:
                         st.write(f'[{timestamp}] {label}')
+            
+            # Повторно використовуємо результати для точно
+            # однакових текстових частин без нового запиту до Gemini.
+            def text_fingerprint(chunk):
+                content = (
+                    str(grade) + '\0'
+                    + str(subject) + '\0'
+                    + chunk['text']
+                )
+                return hashlib.sha256(
+                    content.encode('utf-8')
+                ).hexdigest()
+
+            text_result_cache = {}
+
+            for saved_review in st.session_state.batch_reviews.values():
+                if (
+                    saved_review.get('subject') != subject
+                    or saved_review.get('grade') != grade
+                ):
+                    continue
+
+                saved_results = saved_review.get('results', {})
+
+                for saved_chunk in saved_review.get('chunks', []):
+                    saved_result = saved_results.get(
+                        str(saved_chunk['number'])
+                    )
+
+                    if saved_result and saved_result.get('answer'):
+                        fingerprint = text_fingerprint(saved_chunk)
+                        text_result_cache[fingerprint] = saved_result
+
 
             for index, doc in enumerate(documents):
                 key = active_keys[index]
@@ -953,11 +986,36 @@ if st.button('Розпочати / продовжити повну експер�
                         chunk_no = chunk['number']
                         if ckey in review['results']:
                             continue
-                        result = review_text_with_retry(chunk, subject, grade, api_key, notify=text_notice)
+                       
+                        fingerprint = text_fingerprint(chunk)
+                        cached_result = text_result_cache.get(fingerprint)
+
+                        if cached_result:
+                            result = cached_result
+                            log_event(
+                                f'Текстова частина {chunk_no}: '
+                                'використано збережений результат без Gemini.',
+                                'success',
+                            )
+                        else:
+                            result = review_text_with_retry(
+                                chunk,
+                                subject,
+                                grade,
+                                api_key,
+                                notify=text_notice,
+                            )
+
                         review['results'][ckey] = {
                             'location': chunk['location'],
-                            'answer': result['answer'], 'model': result.get('model', ''),
+                            'answer': result['answer'],
+                            'model': result.get('model', ''),
                         }
+
+                        text_result_cache[fingerprint] = (
+                            review['results'][ckey]
+                        )
+
                         update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)),
                                         f'Текст перевірено: {len(review["results"])}/{total_text} частин')
                     review['text_complete'] = len(review['results']) == total_text
