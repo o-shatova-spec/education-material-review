@@ -480,15 +480,21 @@ def build_tz_report(review):
     extent = volume.get('extent') or {}
     checks = volume.get('checks') or []
 
+    
     sections = [{
         'heading': 'Перевірка фактичного обсягу матеріалу',
         'paragraphs': [
             f"Формат: {extent.get('format', 'Не встановлено')}",
-            f"Фактичний обсяг: {extent.get('count') if extent.get('count') is not None else 'Не встановлено'} "
-            f"{extent.get('unit', '')}",
+            (
+                f"Фактичний обсяг: {extent.get('count')} "
+                f"{'сторінок' if extent.get('format') == 'PDF' else 'слайдів'}"
+                if extent.get('count') is not None
+                else "Фактичний обсяг: не встановлено"
+            ),
             f"Метод визначення: {extent.get('method', 'Не встановлено')}",
         ],
     }]
+
 
     if checks:
         sections.append({
