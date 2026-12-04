@@ -94,3 +94,46 @@ def create_google_report(credentials: Any, folder_id: str, report: Mapping[str, 
     docs = build("docs", "v1", credentials=credentials, cache_discovery=False)
     file_metadata = {
         "name": str(report["title"]),
+        "mimeType": GOOGLE_DOCS_MIME,
+        "parents": [folder_id.strip()],
+    }
+    # Документ створюється одразу в цільовій папці.
+    created = drive.files().create(body=file_metadata, fields="id,webViewLink").execute()
+    document_id = created["id"]
+
+    requests = [
+        {"insertText": {"location": {"index": 1}, "text": text}},
+        {"updateTextStyle": {
+            "range": {"startIndex": 1, "endIndex": 1 + _utf16_length(text)},
+            "textStyle": {
+                "weightedFontFamily": {"fontFamily": "Times New Roman"},
+                "fontSize": {"magnitude": 14, "unit": "PT"},
+                "foregroundColor": {"color": {"rgbColor": {"red": 0, "green": 0, "blue": 0}}},
+            },
+            "fields": "weightedFontFamily,fontSize,foregroundColor",
+        }},
+    ]
+    for start, end, style in heading_ranges:
+        requests.append({"updateParagraphStyle": {
+            "range": {"startIndex": start, "endIndex": end},
+            "paragraphStyle": {"namedStyleType": style},
+            "fields": "namedStyleType",
+        }})
+    # Якщо Google Docs відмовив під час запису, не повідомляємо про успіх.
+    docs.documents().batchUpdate(documentId=document_id, body={"requests": requests}).execute()
+    return created.get("webViewLink") or f"https://docs.google.com/document/d/{document_id}/edit"
+
+
+def create_two_reports(
+    credentials: Any,
+    folder_id: str,
+    expert_report: Mapping[str, Any],
+    technical_report: Mapping[str, Any],
+) -> dict[str, str]:
+    """Створити два незалежні Google Docs; без автоматичного вигадування висновків."""
+    if expert_report.get("title") == technical_report.get("title"):
+        raise ValueError("Два звіти повинні мати різні назви")
+    result = {}
+    result["expert"] = create_google_report(credentials, folder_id, expert_report)
+    result["technical"] = create_google_report(credentials, folder_id, technical_report)
+    return result
