@@ -701,13 +701,18 @@ if st.button('Розпочати / продовжити повну експер�
                         'note': 'Тип матеріалу для перевірки ТЗ ще не визначено.',
                     }
                     
-                    # PPTX однозначно є презентацією.
-                    if filename.lower().endswith('.pptx'):
+                   
+                    # Перевіряємо обсяг відповідно до типу,
+                    # який користувач вибрав для цього файлу.
+                    component = doc.get('component')
+
+                    if component:
                         review['tz_volume'] = check_file_volume(
                             filename,
                             file_bytes,
-                            component='presentation',
+                            component=component,
                         )
+
                     
                     log_event(
                         f"Обсяг файлу: {review['tz_volume']['extent']['count']} "
