@@ -18,6 +18,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 import pymupdf
 
 from agent import API_URL, MODEL
+from gemini_limits import wait_for_request_slot
 
 MAX_ITEMS = 80  # захист від необмеженої кількості запитів
 MAX_INLINE_BYTES = 3_000_000
@@ -215,9 +216,12 @@ def review_visual_item(item, subject, grade, api_key, model=MODEL, notify=None):
     for attempt in range(len(delays) + 1):
         if notify:
             notify('request', attempt + 1, len(delays) + 1, None)
+        
         try:
+            wait_for_request_slot()
             with urlopen(request, timeout=120) as response:
                 result = json.load(response)
+
             if notify:
                 notify('success', attempt + 1, len(delays) + 1, None)
             break
@@ -492,9 +496,12 @@ def review_visual_batch(items, subject, grade, api_key, model=MODEL, notify=None
     for attempt in range(len(delays)+1):
         if notify:
             notify('request', attempt+1, len(delays)+1, None)
+        
         try:
+            wait_for_request_slot()
             with urlopen(request, timeout=120) as response:
                 response_data = json.load(response)
+
             if notify:
                 notify('success', attempt+1, len(delays)+1, None)
             break
