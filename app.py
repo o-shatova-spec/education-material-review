@@ -1474,6 +1474,7 @@ if documents:
                             technical_parts.append(
                                 f"**{label}:** {value}"
                             )
+                    
                     else:
                         technical_parts.append(str(paragraph))
 
@@ -1495,6 +1496,129 @@ if documents:
             mime='text/markdown',
             key='download_lesson_tz',
         )
+        
+        # Збереження двох звітів уроку в Google Drive
+        st.markdown("### Збереження в Google Drive")
+
+        expert_text = "\n\n".join(expert_parts)
+        technical_text = "\n\n".join(technical_parts)
+
+        save_key = hashlib.sha256(
+            (
+                str(st.user.get("email", ""))
+                + "\0" + subject
+                + "\0" + str(grade)
+                + "\0" + lesson_name
+                + "\0" + expert_text
+                + "\0" + technical_text
+            ).encode("utf-8")
+        ).hexdigest()
+
+        if "saved_google_reports" not in st.session_state:
+            st.session_state.saved_google_reports = {}
+
+        saved = st.session_state.saved_google_reports.setdefault(
+            save_key, {}
+        )
+
+        if st.button(
+            "Зберегти два звіти в Google Drive",
+            key="save_reports_google"
+        ):
+            if not subject.strip() or not lesson_title.strip():
+                st.error(
+                    "Спочатку вкажіть навчальний предмет "
+                    "і назву або номер уроку."
+                )
+            else:
+                try:
+                    access_token = st.user.tokens.get("access")
+
+                    if not access_token:
+                        raise ValueError(
+                            "Google access token недоступний."
+                        )
+
+                    credentials = Credentials(
+                        token=access_token
+                    )
+
+                    root_id = st.secrets[
+                        "google_drive"
+                    ]["root_folder_id"]
+
+                    if "folder_id" not in saved:
+                        saved["folder_id"] = create_lesson_folders(
+                            credentials,
+                            root_id,
+                            subject.strip(),
+                            grade,
+                            lesson_title.strip(),
+                        )
+
+                    folder_id = saved["folder_id"]
+
+                    metadata = {
+                        "Предмет": subject,
+                        "Клас": str(grade),
+                        "Урок": lesson_name,
+                    }
+
+                    expert_report = {
+                        "title": "Звіт № 1 — комплексна експертиза",
+                        "metadata": metadata,
+                        "sections": [
+                            {
+                                "heading": "Результати експертизи",
+                                "paragraphs": expert_parts,
+                            }
+                        ],
+                    }
+
+                    technical_report = {
+                        "title": "Звіт № 2 — відповідність ТЗ",
+                        "metadata": metadata,
+                        "sections": [
+                            {
+                                "heading": "Перевірені вимоги",
+                                "paragraphs": technical_parts,
+                            }
+                        ],
+                    }
+
+                    if "expert" not in saved:
+                        saved["expert"] = create_google_report(
+                            credentials, folder_id, expert_report
+                        )
+
+                    if "technical" not in saved:
+                        saved["technical"] = create_google_report(
+                            credentials, folder_id, technical_report
+                        )
+
+                    st.success(
+                        "Обидва звіти збережено в Google Drive."
+                    )
+
+                except Exception as exc:
+                    st.error(
+                        "Помилка збереження: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+
+        if saved.get("expert"):
+            st.link_button(
+                "Відкрити звіт № 1",
+                saved["expert"]
+            )
+
+        if saved.get("technical"):
+            st.link_button(
+                "Відкрити звіт № 2",
+                saved["technical"]
+            )
+
+
 
 else:
     st.caption('Завантажте матеріали, щоб запустити експертизу.')
