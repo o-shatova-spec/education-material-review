@@ -1,6 +1,7 @@
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from google_reports import create_lesson_folders, create_google_report
+from review_checkpoint import save_checkpoint, load_checkpoint
 
 import csv
 import re
@@ -954,6 +955,94 @@ if 'batch_reviews' not in st.session_state:
 # Стан кожного документа не змішується з іншими; перезапуск відбувається лише за зміни файлу / параметрів.
 active_keys = [d['key'] + ':' + str(grade) + ':' + subject for d in documents]
 
+# Постійне збереження проміжних результатів експертизи.
+
+def checkpoint_credentials():
+    access_token = st.user.tokens.get("access")
+
+    if not access_token:
+        raise RuntimeError(
+            "Немає Google access token для збереження експертизи."
+        )
+
+    return Credentials(token=access_token)
+
+
+def checkpoint_key(document_key):
+    """Окрема контрольна точка для користувача та параметрів."""
+    user_email = str(st.user.get("email") or "").strip().lower()
+
+    if not user_email:
+        raise RuntimeError(
+            "Не встановлено email авторизованого користувача."
+        )
+
+    return json.dumps(
+        {
+            "version": 1,
+            "user": user_email,
+            "document": document_key,
+            "grade": grade,
+            "subject": subject,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
+def save_review_progress(document_key, review):
+    """Зберегти поточний стан документа в Google Drive."""
+    root_id = st.secrets["google_drive"]["root_folder_id"]
+
+    return save_checkpoint(
+        checkpoint_credentials(),
+        root_id,
+        checkpoint_key(document_key),
+        review,
+    )
+
+
+def load_review_progress(document_key):
+    """Знайти збережену контрольну точку документа."""
+    root_id = st.secrets["google_drive"]["root_folder_id"]
+
+    return load_checkpoint(
+        checkpoint_credentials(),
+        root_id,
+        checkpoint_key(document_key),
+    )
+  
+# Тимчасова перевірка запису й читання Google Drive.
+with st.sidebar:
+    if st.button("Тест збереження прогресу"):
+        try:
+            test_key = "checkpoint_connection_test_v1"
+            test_review = {
+                "test": True,
+                "message": "Перевірка контрольної точки",
+                "results": {"1": {"answer": "Тест успішний"}},
+            }
+
+            save_review_progress(test_key, test_review)
+            restored = load_review_progress(test_key)
+
+            if restored == test_review:
+                st.success(
+                    "Google Drive: запис і відновлення працюють."
+                )
+            else:
+                st.error(
+                    "Дані після відновлення не збігаються."
+                )
+
+        except Exception as exc:
+            st.error(
+                f"Помилка контрольної точки: "
+                f"{type(exc).__name__}: {exc}"
+            )
+  
+
+
 st.header('3. Повна експертиза')
 if st.button('Розпочати / продовжити повну експертизу всіх документів',
              type='primary', disabled=not documents):
@@ -1038,12 +1127,47 @@ if st.button('Розпочати / продовжити повну експер�
 
                 try:
                     update_document(0.02, 'Читання документа та підготовка тексту…')
+                    
+                   
                     review = st.session_state.batch_reviews.get(key)
+
+                    # Відновлення попередньої експертизи з Google Drive
+                    if review is None:
+                        try:
+                            saved_review = load_review_progress(key)
+
+                            if (
+                                isinstance(saved_review, dict)
+                                and saved_review.get("name") == filename
+                                and saved_review.get("subject") == subject
+                                and saved_review.get("grade") == grade
+                                and isinstance(saved_review.get("chunks"), list)
+                                and isinstance(saved_review.get("results"), dict)
+                                and isinstance(saved_review.get("visual_results"), dict)
+                            ):
+                                review = saved_review
+                                st.session_state.batch_reviews[key] = review
+
+                                log_event(
+                                    f"{filename}: відновлено попередні результати "
+                                    "з Google Drive.",
+                                    "success",
+                                )
+
+                        except Exception as exc:
+                            log_event(
+                                "Не вдалося завантажити контрольну точку: "
+                                f"{type(exc).__name__}: {exc}",
+                                "warning",
+                            )
+
+                    # Якщо попередніх результатів немає,
+                    # створюємо нову експертизу документа
                     if review is None:
                         blocks, links = extract_document(doc['file'])
                         chunks = build_chunks(blocks)
                         findings, _ = analyze(blocks, links)
-                        
+
                         review = {
                             'name': filename,
                             'subject': subject,
@@ -1060,12 +1184,15 @@ if st.button('Розпочати / продовжити повну експер�
                             'visual_complete': False,
                             'errors': [],
                         }
+
                         st.session_state.batch_reviews[key] = review
 
+                    # Очищаємо помилки попереднього запуску
+                    # та оновлюємо назву уроку
                     review['errors'] = []
                     review['lesson_title'] = lesson_title.strip()
 
-                    
+                  
                     # Фактичний обсяг файлу визначається програмно, без Gemini.
                     file_bytes = doc['file'].getvalue()
                     review['tz_volume'] = {
@@ -1148,6 +1275,21 @@ if st.button('Розпочати / продовжити повну експер�
                         text_result_cache[fingerprint] = (
                             review['results'][ckey]
                         )
+                        
+                        try:
+                            save_review_progress(key, review)
+                            log_event(
+                                f"Текстова частина {chunk_no}: "
+                                "результат збережено в Google Drive.",
+                                "success",
+                            )
+                        except Exception as exc:
+                            log_event(
+                                "Не вдалося зберегти контрольну точку: "
+                                f"{type(exc).__name__}: {exc}",
+                                "warning",
+                            )
+
 
                         update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)),
                                         f'Текст перевірено: {len(review["results"])}/{total_text} частин')
@@ -1242,7 +1384,23 @@ if st.button('Розпочати / продовжити повну експер�
                             st.session_state.visual_cache[fingerprint] = (
                                 batch_results[item['id']]
                             )
+                            
+                        try:
+                            save_review_progress(key, review)
+                            log_event(
+                                "Візуальний пакет збережено "
+                                "в Google Drive.",
+                                "success",
+                            )
+                        except Exception as exc:
+                            log_event(
+                                "Не вдалося зберегти візуальний пакет: "
+                                f"{type(exc).__name__}: {exc}",
+                                "warning",
+                            )
 
+
+                        
                         visual_calls += len(batch)
                         update_document(0.65 + 0.30 * (len(review['visual_results']) / max(total_visual, 1)),
                                         f'Зображення перевірено: {len(review["visual_results"])}/{total_visual}')
