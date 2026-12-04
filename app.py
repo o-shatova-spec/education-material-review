@@ -1012,36 +1012,6 @@ def load_review_progress(document_key):
         checkpoint_key(document_key),
     )
   
-# Тимчасова перевірка запису й читання Google Drive.
-with st.sidebar:
-    if st.button("Тест збереження прогресу"):
-        try:
-            test_key = "checkpoint_connection_test_v1"
-            test_review = {
-                "test": True,
-                "message": "Перевірка контрольної точки",
-                "results": {"1": {"answer": "Тест успішний"}},
-            }
-
-            save_review_progress(test_key, test_review)
-            restored = load_review_progress(test_key)
-
-            if restored == test_review:
-                st.success(
-                    "Google Drive: запис і відновлення працюють."
-                )
-            else:
-                st.error(
-                    "Дані після відновлення не збігаються."
-                )
-
-        except Exception as exc:
-            st.error(
-                f"Помилка контрольної точки: "
-                f"{type(exc).__name__}: {exc}"
-            )
-  
-
 
 st.header('3. Повна експертиза')
 if st.button('Розпочати / продовжити повну експертизу всіх документів',
