@@ -27,13 +27,15 @@ def _find_file(drive, parent_id, name):
         f"and '{parent_id}' in parents "
         "and trashed = false"
     )
+   
     response = drive.files().list(
         q=query,
         fields="files(id,name,mimeType),nextPageToken",
-        page_size=100,
+        pageSize=100,
         supportsAllDrives=True,
         includeItemsFromAllDrives=True
     ).execute()
+
     return next(
         (item for item in response.get("files", [])
          if item["name"] == name),
