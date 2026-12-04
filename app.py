@@ -15,8 +15,7 @@ from visual_review import collect_visual_items, review_visual_item, review_visua
 import time
 from zipfile import ZipFile, BadZipFile
 
-from tz_checks import check_file_volume, check_presentation_pdf
-
+from tz_checks import check_file_volume, check_presentation_pdf, count_extent
 
 st.set_page_config(page_title='Аналіз навчальних посібників', page_icon='📚', layout='wide')
 
@@ -669,6 +668,32 @@ if st.button('Розпочати / продовжити повну експер�
                         }
                         st.session_state.batch_reviews[key] = review
                     review['errors'] = []
+                    
+                    # Фактичний обсяг файлу визначається програмно, без Gemini.
+                    file_bytes = doc['file'].getvalue()
+                    review['tz_volume'] = {
+                        'extent': count_extent(filename, file_bytes),
+                        'checks': [],
+                        'note': 'Тип матеріалу для перевірки ТЗ ще не визначено.',
+                    }
+                    
+                    # PPTX однозначно є презентацією.
+                    if filename.lower().endswith('.pptx'):
+                        review['tz_volume'] = check_file_volume(
+                            filename,
+                            file_bytes,
+                            component='presentation',
+                        )
+                    
+                    log_event(
+                        f"Обсяг файлу: {review['tz_volume']['extent']['count']} "
+                        f"{review['tz_volume']['extent']['unit']}; "
+                        f"формат {review['tz_volume']['extent']['format']}."
+                        if review['tz_volume']['extent']['count'] is not None
+                        else 'Точну кількість сторінок DOCX не встановлено.',
+                        'info',
+                    )
+
                     total_text = len(review['chunks'])
                     total_saved = len(review['results'])
                     log_event(f'Текст: {total_saved}/{total_text} частин уже збережено.')
