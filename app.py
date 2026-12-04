@@ -52,6 +52,50 @@ with st.sidebar:
 
 
 # Перевірка доступу до Google Drive
+
+# Створення кореневої папки для звітів
+with st.sidebar:
+    if st.button("Створити папку для звітів"):
+        try:
+            access_token = st.user.tokens.get("access")
+
+            if not access_token:
+                st.error("Google access token недоступний.")
+            else:
+                credentials = Credentials(token=access_token)
+
+                drive = build(
+                    "drive",
+                    "v3",
+                    credentials=credentials,
+                    cache_discovery=False
+                )
+
+                folder_metadata = {
+                    "name": "Експертиза навчальних матеріалів",
+                    "mimeType": "application/vnd.google-apps.folder",
+                }
+
+                folder = drive.files().create(
+                    body=folder_metadata,
+                    fields="id,name,webViewLink"
+                ).execute()
+
+                st.success("Папку Google Drive створено!")
+                st.write("Назва:", folder["name"])
+                st.write("ID:", folder["id"])
+                st.link_button(
+                    "Відкрити папку",
+                    folder.get("webViewLink")
+                    or f"https://drive.google.com/drive/folders/{folder['id']}"
+                )
+
+        except Exception as exc:
+            st.error(
+                f"Не вдалося створити папку: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
 with st.sidebar:
     if st.button("Перевірити доступ до Google Drive"):
         try:
