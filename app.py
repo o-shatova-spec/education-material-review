@@ -634,17 +634,43 @@ kind = st.selectbox('Тип', [
     'Комплект матеріалів', 'Окремий урок',
 ])
 
+
 st.header('2. Завантаження матеріалів')
-mode = st.radio('Спосіб завантаження', ['Окремі файли', 'Папка', 'ZIP-архів'], horizontal=True)
+
+# Ідентифікація уроку, до якого належать завантажені матеріали.
+lesson_title = st.text_input(
+    'Назва або номер уроку',
+    placeholder='Наприклад: Урок 2. Чисельність населення України',
+    help='Усі файли поточного завантаження належать до цього уроку.',
+    key='lesson_title',
+)
+
+mode = st.radio(
+    'Спосіб завантаження',
+    ['Окремі файли', 'Папка', 'ZIP-архів'],
+    horizontal=True,
+)
+
 if mode == 'Папка':
-    uploads = st.file_uploader('Оберіть папку з PDF, DOCX і PPTX',
-                               type=['pdf', 'docx', 'pptx'], accept_multiple_files='directory',
-                               key='folder_upload')
+    uploads = st.file_uploader(
+        'Оберіть папку з PDF, DOCX і PPTX',
+        type=['pdf', 'docx', 'pptx'],
+        accept_multiple_files='directory',
+        key='folder_upload',
+    )
 elif mode == 'ZIP-архів':
-    uploads = st.file_uploader('Завантажте ZIP із PDF, DOCX і PPTX', type=['zip'], key='zip_upload')
+    uploads = st.file_uploader(
+        'Завантажте ZIP із PDF, DOCX і PPTX',
+        type=['zip'],
+        key='zip_upload',
+    )
 else:
-    uploads = st.file_uploader('Один або кілька PDF/DOCX/PPTX', type=['pdf', 'docx', 'pptx'],
-                               accept_multiple_files=True, key='files_upload')
+    uploads = st.file_uploader(
+        'Один або кілька PDF/DOCX/PPTX',
+        type=['pdf', 'docx', 'pptx'],
+        accept_multiple_files=True,
+        key='files_upload',
+    )
 
 try:
     documents, upload_notes = selected_documents(mode, uploads)
@@ -653,9 +679,11 @@ except Exception as exc:
 
 for note in upload_notes:
     st.warning(note)
+
 if documents:
     st.write(f'Обрано документів: **{len(documents)}**')
     st.caption(' · '.join(d['name'] for d in documents))
+
     st.markdown('**Тип кожного документа для перевірки ТЗ**')
 
     component_options = {
@@ -667,7 +695,12 @@ if documents:
 
     for document in documents:
         filename = document['name']
-        default_index = 2 if filename.lower().endswith('.pptx') else 0
+
+        # Для PPTX за замовчуванням пропонуємо презентацію.
+        # Для PDF і DOCX тип визначає користувач.
+        default_index = (
+            2 if filename.lower().endswith('.pptx') else 0
+        )
 
         selected_type = st.selectbox(
             f'Тип матеріалу: {filename}',
@@ -679,9 +712,13 @@ if documents:
         )
 
         document['component'] = component_options[selected_type]
+        document['lesson_title'] = lesson_title.strip()
 
-st.caption('За один пакет: до 8 документів по 15 МБ. При великій кількості сторінок '
-           'може знадобитися повторне натискання для продовження незавершеного аналізу.')
+st.caption(
+    'За один пакет: до 8 документів по 15 МБ. '
+    'При великій кількості сторінок може знадобитися '
+    'повторне натискання для продовження незавершеного аналізу.'
+)
 
 if 'batch_reviews' not in st.session_state:
     st.session_state.batch_reviews = {}
@@ -745,16 +782,28 @@ if st.button('Розпочати / продовжити повну експер�
                         blocks, links = extract_document(doc['file'])
                         chunks = build_chunks(blocks)
                         findings, _ = analyze(blocks, links)
+                        
                         review = {
-                            'name': filename, 'subject': subject, 'grade': grade,
-                            'kind': kind, 'chunks': chunks, 'results': {},
+                            'name': filename,
+                            'subject': subject,
+                            'grade': grade,
+                            'kind': kind,
+                            'lesson_title': lesson_title.strip(),
+                            'chunks': chunks,
+                            'results': {},
                             'heuristic_findings': findings,
-                            'visual_results': {}, 'visual_notes': [], 'visual_total': 0,
-                            'text_complete': False, 'visual_complete': False,
+                            'visual_results': {},
+                            'visual_notes': [],
+                            'visual_total': 0,
+                            'text_complete': False,
+                            'visual_complete': False,
                             'errors': [],
                         }
                         st.session_state.batch_reviews[key] = review
+
                     review['errors'] = []
+                    review['lesson_title'] = lesson_title.strip()
+
                     
                     # Фактичний обсяг файлу визначається програмно, без Gemini.
                     file_bytes = doc['file'].getvalue()
