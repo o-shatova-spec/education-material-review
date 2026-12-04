@@ -1024,6 +1024,22 @@ if st.button('Розпочати / продовжити повну експер�
                         log_event('Текст із документа не витягнуто; перевіряємо можливість візуального аналізу.', 'warning')
 
                     update_document(0.65, 'Підготовка зображень, графіків і слайдів…')
+                    
+                    # Кеш візуальних результатів у поточному сеансі.
+                    if 'visual_cache' not in st.session_state:
+                        st.session_state.visual_cache = {}
+
+                    def visual_fingerprint(item):
+                        digest = hashlib.sha256()
+                        digest.update(str(subject).encode('utf-8'))
+                        digest.update(str(grade).encode('utf-8'))
+                        digest.update(item['mime_type'].encode('utf-8'))
+                        digest.update(
+                            item.get('context', '').encode('utf-8')
+                        )
+                        digest.update(item['data'])
+                        return digest.hexdigest()
+
                     visual_items, notes = collect_visual_items(doc['file'])
                     review['visual_total'] = len(visual_items)
                     review['visual_notes'] = notes
@@ -1046,8 +1062,31 @@ if st.button('Розпочати / продовжити повну експер�
 
                     # Групуємо ще не перевірені зображення по два: менше HTTP-запитів
                     # без вилучення жодного зображення чи змішування висновків.
-                    remaining = [item for item in visual_items
-                                 if item['id'] not in review['visual_results']]
+                   
+                    remaining = []
+
+                    for item in visual_items:
+                        if item['id'] in review['visual_results']:
+                            continue
+
+                        fingerprint = visual_fingerprint(item)
+                        cached = st.session_state.visual_cache.get(
+                            fingerprint
+                        )
+
+                        if cached is not None:
+                            review['visual_results'][item['id']] = {
+                                'location': item['location'],
+                                **cached,
+                            }
+                            log_event(
+                                f"{item['location']}: використано кеш "
+                                'без запиту до Gemini.',
+                                'success',
+                            )
+                        else:
+                            remaining.append(item)
+
                     for offset in range(0, len(remaining), 2):
                         remaining_budget = MAX_VISUAL_PER_CLICK - visual_calls
                         if remaining_budget <= 0:
@@ -1065,6 +1104,12 @@ if st.button('Розпочати / продовжити повну експер�
                             review['visual_results'][item['id']] = {
                                 'location': item['location'], **batch_results[item['id']],
                             }
+                          
+                            fingerprint = visual_fingerprint(item)
+                            st.session_state.visual_cache[fingerprint] = (
+                                batch_results[item['id']]
+                            )
+
                         visual_calls += len(batch)
                         update_document(0.65 + 0.30 * (len(review['visual_results']) / max(total_visual, 1)),
                                         f'Зображення перевірено: {len(review["visual_results"])}/{total_visual}')
