@@ -88,11 +88,23 @@ with st.sidebar:
                 else:
                     st.warning("Вказаний ID не належить папці.")
 
+        
         except Exception as exc:
-            st.error(
-                "Не вдалося підтвердити доступ до папки Google Drive. "
-                f"Тип помилки: {type(exc).__name__}"
-            )
+            from googleapiclient.errors import HttpError
+
+            if isinstance(exc, HttpError):
+                st.error(
+                    f"Помилка Google Drive API: HTTP {exc.resp.status}"
+                )
+                st.write(
+                    "Деталі:",
+                    str(exc.error_details)
+                )
+            else:
+                st.error(
+                    f"Помилка: {type(exc).__name__}: {exc}"
+                )
+
 
 
 PRAVOPYS_URL = ('https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/'
