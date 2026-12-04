@@ -593,6 +593,30 @@ for note in upload_notes:
 if documents:
     st.write(f'Обрано документів: **{len(documents)}**')
     st.caption(' · '.join(d['name'] for d in documents))
+    st.markdown('**Тип кожного документа для перевірки ТЗ**')
+
+    component_options = {
+        'Не визначено': None,
+        'Робочий аркуш учнівства': 'worksheet',
+        'Презентація': 'presentation',
+        'Посібник учителя': 'teacher_guide',
+    }
+
+    for document in documents:
+        filename = document['name']
+        default_index = 2 if filename.lower().endswith('.pptx') else 0
+
+        selected_type = st.selectbox(
+            f'Тип матеріалу: {filename}',
+            options=list(component_options.keys()),
+            index=default_index,
+            key='component_' + hashlib.md5(
+                document['key'].encode('utf-8')
+            ).hexdigest(),
+        )
+
+        document['component'] = component_options[selected_type]
+
 st.caption('За один пакет: до 8 документів по 15 МБ. При великій кількості сторінок '
            'може знадобитися повторне натискання для продовження незавершеного аналізу.')
 
