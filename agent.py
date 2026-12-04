@@ -594,10 +594,35 @@ def review_chunk(
             ) as response:
                 result = json.load(response)
 
+        
         except HTTPError as exc:
             if exc.code == 429:
+                retry_after = exc.headers.get("Retry-After")
+
+                try:
+                    error_data = json.loads(
+                        exc.read().decode("utf-8")
+                    )
+                    google_error = error_data.get("error", {})
+                    message = str(
+                        google_error.get(
+                            "message",
+                            "Перевищено обмеження Gemini API."
+                        )
+                    )
+                except (ValueError, UnicodeError):
+                    message = "Перевищено обмеження Gemini API."
+
+                details = message[:1200]
+
+                if retry_after:
+                    details += (
+                        f" Рекомендована затримка: "
+                        f"{retry_after}."
+                    )
+
                 raise RuntimeError(
-                    "Вичерпано квоту Gemini API (HTTP 429)."
+                    f"Gemini API HTTP 429: {details}"
                 ) from None
 
             if exc.code in (401, 403):
