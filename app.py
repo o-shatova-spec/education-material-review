@@ -830,6 +830,18 @@ if documents:
         if not review:
             continue
         with st.container(border=True):
+            volume = review.get('tz_volume')
+            if volume:
+                extent = volume.get('extent', {})
+                count = extent.get('count')
+                unit = extent.get('unit', '')
+                if count is not None:
+                    st.info(f'Фактичний обсяг документа: {count} {unit}')
+                else:
+                    st.warning('Точну кількість сторінок не встановлено.')
+            else:
+                st.warning('Підрахунок сторінок ще не виконано для цього документа.')
+
             st.subheader(doc['name'])
             if review.get('errors'):
                 for error in dict.fromkeys(review['errors']):
