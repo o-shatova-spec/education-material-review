@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from gemini_limits import wait_for_request_slot
 
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -586,6 +587,8 @@ def review_chunk(
             },
             method="POST",
         )
+
+        wait_for_request_slot()
 
         try:
             with urlopen(
