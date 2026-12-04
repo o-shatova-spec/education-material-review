@@ -1041,8 +1041,10 @@ if documents:
                 st.warning('Підрахунок сторінок ще не виконано для цього документа.')
             
             # Результати перевірки обсягу за конкретними пунктами ТЗ.
+            
+            # Результати перевірки обсягу за пунктами ТЗ.
             if volume:
-                checks = volume.get('checks', [])
+                checks = volume.get('checks') or []
 
                 if checks:
                     st.markdown('**Відповідність обсягу вимогам ТЗ**')
@@ -1056,23 +1058,6 @@ if documents:
                             'Результат': check.get('status', ''),
                             'Обґрунтування': check.get('explanation', ''),
                         })
-                      
-                    st.dataframe(
-                        rows,
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-                    if any(
-                        check.get('status') == 'грубе порушення'
-                        for check in checks
-                    ):
-                        st.error(
-                            'Виявлено грубе порушення вимоги ТЗ '
-                            'щодо мінімального обсягу.'
-                        )
-                elif volume.get('note'):
-                    st.caption(volume['note'])
 
                     st.dataframe(
                         rows,
@@ -1088,9 +1073,9 @@ if documents:
                             'Виявлено грубе порушення вимоги ТЗ '
                             'щодо мінімального обсягу.'
                         )
+
                 elif volume.get('note'):
                     st.caption(volume['note'])
-
 
             st.subheader(doc['name'])
             
