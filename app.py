@@ -19,6 +19,35 @@ from tz_checks import check_file_volume, check_presentation_pdf, count_extent
 
 st.set_page_config(page_title='Аналіз навчальних посібників', page_icon='📚', layout='wide')
 
+# Авторизація користувача через Google
+if not st.user.is_logged_in:
+    st.title("Аналіз навчальних посібників")
+    st.info(
+        "Для роботи із застосунком та збереження "
+        "результатів експертизи увійдіть через Google."
+    )
+
+    if st.button(
+        "Увійти через Google",
+        type="primary",
+        use_container_width=True
+    ):
+        st.login()
+
+    st.stop()
+
+# Інформація про авторизованого користувача
+with st.sidebar:
+    st.success("Вхід через Google виконано")
+
+    user_name = st.user.get("name")
+    if user_name:
+        st.write(f"Користувач: {user_name}")
+
+    if st.button("Вийти з Google"):
+        st.logout()
+
+
 PRAVOPYS_URL = ('https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/'
                 '01-03/sdm-ukrayinskii-pravopis-vidannia.pdf')
 
