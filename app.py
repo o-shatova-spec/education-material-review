@@ -777,6 +777,44 @@ st.caption(
     'повторне натискання для продовження незавершеного аналізу.'
 )
 
+
+# Групування версій навчальних матеріалів.
+# Підтримується будь-яка кількість файлів, включно з одним.
+
+material_groups = {}
+
+for document in documents:
+    filename = document['name'].replace('\\', '/')
+    parts = filename.rsplit('/', 1)
+
+    folder = parts[0].lower() if len(parts) > 1 else ''
+    basename = parts[-1]
+
+    stem = basename.rsplit('.', 1)[0]
+    stem = ' '.join(
+        stem.lower().replace('_', ' ').replace('-', ' ').split()
+    )
+
+    component = document.get('component')
+    group_key = (folder, stem, component)
+
+    material_groups.setdefault(group_key, []).append(document)
+
+if documents:
+    st.markdown('**Групування навчальних матеріалів**')
+
+    for group in material_groups.values():
+        filenames = [item['name'] for item in group]
+
+        if len(group) == 1:
+            st.caption(f'Окремий матеріал: {filenames[0]}')
+        else:
+            st.success(
+                f'Версії одного матеріалу: '
+                + ' | '.join(filenames)
+            )
+
+
 if 'batch_reviews' not in st.session_state:
     st.session_state.batch_reviews = {}
 
