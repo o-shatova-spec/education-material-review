@@ -137,3 +137,79 @@ def create_two_reports(
     result["expert"] = create_google_report(credentials, folder_id, expert_report)
     result["technical"] = create_google_report(credentials, folder_id, technical_report)
     return result
+
+
+FOLDER_MIME = "application/vnd.google-apps.folder"
+
+
+def find_or_create_folder(drive, parent_id: str, name: str) -> str:
+    """Знайти папку або створити її, якщо вона відсутня."""
+    name = name.strip()
+    if not name:
+        raise ValueError("Назва папки не може бути порожньою")
+
+    # Екранування спеціальних символів для запиту Drive API.
+    safe_name = name.replace("\\", "\\\\").replace("'", "\\'")
+
+    query = (
+        f"'{parent_id}' in parents "
+        f"and name = '{safe_name}' "
+        f"and mimeType = '{FOLDER_MIME}' "
+        "and trashed = false"
+    )
+
+    existing = drive.files().list(
+        q=query,
+        fields="nextPageToken,files(id,name)",
+        pageSize=100,
+    ).execute()
+
+    folders = existing.get("files", [])
+
+    if folders:
+        return folders[0]["id"]
+
+    created = drive.files().create(
+        body={
+            "name": name,
+            "mimeType": FOLDER_MIME,
+            "parents": [parent_id],
+        },
+        fields="id",
+    ).execute()
+
+    return created["id"]
+
+
+def create_lesson_folders(
+    credentials,
+    root_folder_id: str,
+    subject: str,
+    grade: int,
+    lesson: str,
+) -> str:
+    """Створити структуру предмет / клас / урок."""
+    if not subject.strip() or not lesson.strip():
+        raise ValueError("Необхідно вказати предмет і назву уроку")
+
+    drive = build(
+        "drive",
+        "v3",
+        credentials=credentials,
+        cache_discovery=False,
+    )
+
+    subject_id = find_or_create_folder(
+        drive, root_folder_id, subject
+    )
+
+    grade_id = find_or_create_folder(
+        drive, subject_id, f"{grade} клас"
+    )
+
+    lesson_id = find_or_create_folder(
+        drive, grade_id, lesson
+    )
+
+    return lesson_id
+
