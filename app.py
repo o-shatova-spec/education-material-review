@@ -473,6 +473,63 @@ def review_text_with_retry(chunk, subject, grade, api_key, notify=None):
             time.sleep(delays[attempt])
 
 
+
+def build_tz_report(review):
+    """Підготувати звіт за фактично перевіреними вимогами ТЗ."""
+    volume = review.get('tz_volume') or {}
+    extent = volume.get('extent') or {}
+    checks = volume.get('checks') or []
+
+    sections = [{
+        'heading': 'Перевірка фактичного обсягу матеріалу',
+        'paragraphs': [
+            f"Формат: {extent.get('format', 'Не встановлено')}",
+            f"Фактичний обсяг: {extent.get('count') if extent.get('count') is not None else 'Не встановлено'} "
+            f"{extent.get('unit', '')}",
+            f"Метод визначення: {extent.get('method', 'Не встановлено')}",
+        ],
+    }]
+
+    if checks:
+        sections.append({
+            'heading': 'Відповідність окремим положенням ТЗ',
+            'paragraphs': [
+                {
+                    'Пункт ТЗ': check.get('clause', ''),
+                    'Вимога': check.get('requirement', ''),
+                    'Фактичний обсяг': check.get('count', ''),
+                    'Результат': check.get('status', ''),
+                    'Обґрунтування': check.get('explanation', ''),
+                }
+                for check in checks
+            ],
+        })
+
+    if volume.get('note'):
+        sections.append({
+            'heading': 'Примітки та обмеження перевірки',
+            'paragraphs': [volume['note']],
+        })
+
+    sections.append({
+        'heading': 'Статус перевірки',
+        'paragraphs': [
+            'Це частковий звіт: перевірено лише обсяг документа. '
+            'Інші вимоги технічного завдання ще не оцінено.'
+        ],
+    })
+
+    return {
+        'title': 'Звіт про перевірку відповідності технічному завданню',
+        'metadata': {
+            'Файл': review.get('name', ''),
+            'Предмет': review.get('subject', ''),
+            'Клас': review.get('grade', ''),
+        },
+        'sections': sections,
+    }
+
+
 def render_report(review):
     grouped, language, unrecognized = group_ai_sections(review['results'])
     report = [
