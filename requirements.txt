@@ -4,3 +4,5 @@ pymupdf
 google-api-python-client
 google-auth
 google-auth-oauthlib
+Authlib>=1.3.2
+
