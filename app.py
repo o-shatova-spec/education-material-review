@@ -10,8 +10,12 @@ from docx import Document
 import hashlib
 import json
 from agent import build_chunks, review_chunk
+from visual_review import collect_visual_items, review_visual_item, review_visual_batch, extract_pptx_content
 
 import time
+from zipfile import ZipFile, BadZipFile
+
+from tz_checks import check_file_volume, check_presentation_pdf, count_extent
 
 st.set_page_config(page_title='Аналіз навчальних посібників', page_icon='📚', layout='wide')
 
@@ -126,6 +130,9 @@ def extract_document(file):
                 links.append(
                     ("Гіперпосилання DOCX", str(rel.target_ref))
                 )
+
+    elif file.name.lower().endswith(".pptx"):
+        blocks, links = extract_pptx_content(data)
 
     return blocks, links
 
@@ -249,413 +256,1114 @@ def csv_bytes(findings):
     return out.getvalue().encode('utf-8-sig')
 
 
-st.title('Аналіз навчальних посібників')
-st.caption('Прототип: мовні конструкції, англіцизми, джерела та попередня вікова доступність')
-st.warning('Використовуйте лише відкриті або спеціально підготовлені матеріали. Не завантажуйте конфіденційні документи УІРО.')
-st.markdown(f'Нормативне джерело: [Український правопис (2026)]({PRAVOPYS_URL}). PDF є джерелом норм, але не автоматичним коректором.')
 
-st.header('1. Відомості про посібник')
-name = st.text_input('Назва посібника')
+# ---------------- ПАКЕТНА КОМПЛЕКСНА ЕКСПЕРТИЗА ----------------
+# Мовна експертиза, передбачена agent.py, залишається без змін.
+MAX_DOCUMENTS = 8
+MAX_DOCUMENT_BYTES = 15 * 1024 * 1024
+MAX_VISUAL_PER_CLICK = 40
+MAX_ZIP_ENTRIES = 200
+
+
+def make_document(original_name, content):
+    """Уніфікуємо UploadedFile та вкладення ZIP без запису на диск."""
+    content = bytes(content)
+    if len(content) > MAX_DOCUMENT_BYTES:
+        raise ValueError(f"{original_name}: файл більший за 15 МБ.")
+    name_safe = str(original_name).replace('\\', '/').lstrip('/')
+    if not name_safe.lower().endswith(('.pdf', '.docx', '.pptx')):
+        return None
+    # macOS/архіватори додають не-документи з префіксом ._ і каталоги __MACOSX.
+    pieces = name_safe.split('/')
+    if any(part.startswith('._') or part in ('__MACOSX', '.DS_Store') for part in pieces):
+        return None
+    file_obj = BytesIO(content)
+    file_obj.name = name_safe
+    key = hashlib.sha256(content).hexdigest() + ':' + name_safe
+    return {'key': key, 'name': name_safe, 'file': file_obj, 'size': len(content)}
+
+
+def selected_documents(mode, source_files):
+    documents, warnings = [], []
+    if mode == 'ZIP-архів':
+        if source_files is None:
+            return [], []
+        try:
+            with ZipFile(BytesIO(source_files.getvalue())) as archive:
+                members = [x for x in archive.infolist() if not x.is_dir()]
+                if len(members) > MAX_ZIP_ENTRIES:
+                    raise ValueError('Архів містить забагато об’єктів (понад 200).')
+                for member in members:
+                    name = member.filename.replace('\\', '/')
+                    # Не розпаковуємо каталоги, службові файли, шляхи виходу за межі папки.
+                    if name.startswith('/') or '..' in name.split('/') or '__MACOSX/' in name or any(part.startswith('._') for part in name.split('/')):
+                        continue
+                    if not name.lower().endswith(('.pdf', '.docx', '.pptx')):
+                        continue
+                    if member.file_size > MAX_DOCUMENT_BYTES:
+                        warnings.append(f'{name}: понад 15 МБ — пропущено.')
+                        continue
+                    if len(documents) >= MAX_DOCUMENTS:
+                        warnings.append(f'Ліміт: {MAX_DOCUMENTS} документів за один пакет.')
+                        break
+                    item = make_document(name, archive.read(member))
+                    if item is not None:
+                        documents.append(item)
+        except (BadZipFile, RuntimeError) as exc:
+            raise ValueError('ZIP-архів пошкоджений або недоступний для читання.') from exc
+    else:
+        for uploaded in (source_files or []):
+            if len(documents) >= MAX_DOCUMENTS:
+                warnings.append(f'Ліміт: {MAX_DOCUMENTS} документів за один пакет.')
+                break
+            try:
+                item = make_document(uploaded.name, uploaded.getvalue())
+                if item is not None:
+                    documents.append(item)
+            except ValueError as exc:
+                warnings.append(str(exc))
+    # Уникаємо повторної перевірки повністю однакових файлів у тому самому списку.
+    unique = {item['key']: item for item in documents}
+    return list(unique.values()), warnings
+
+
+CRITERIA = [
+    'Логіко-семантична експертиза',
+    'Наукова та фактологічна експертиза',
+    'Педагогічна та методична експертиза',
+    'Нормативна експертиза',
+    'Антидискримінаційна експертиза',
+    'Психологічна та вікова експертиза',
+    'Інклюзивність та доступність',
+    'Візуальна та графічна експертиза',
+    'Академічна доброчесність та джерела',
+    'Безпечність навчальної діяльності',
+    'Цифрові та інтерактивні ресурси',
+    'Підсумкова комплексна оцінка',
+]
+
+
+def normalize_heading(value):
+    value = re.sub(r'[*_`#]', '', str(value))
+    return re.sub(r'\s+', ' ', value).strip().lower().rstrip(' :.')
+
+
+HEADING_MAP = {normalize_heading(s): i for i, s in enumerate(CRITERIA)}
+HEADING_MAP.update({
+    'академічна доброчесність та використання джерел': 8,
+    'цифрові та інтерактивні навчальні ресурси': 10,
+})
+HEADING_RE = re.compile(
+    r'^\s*(?:#{1,6}\s*)?(?:\*\*)?(?:\d{1,2}\.\s*)?'
+    r'(?P<title>[^\n:]{4,130}?)(?:\*\*)?\s*(?::\s*(?P<inline>.*))?$'
+)
+
+
+def group_ai_sections(results):
+    grouped = {i: [] for i in range(len(CRITERIA))}
+    language, unrecognized = [], []
+    for key in sorted(results, key=int):
+        item = results[key]
+        current, lines, recognized = None, [], False
+        location = item['location']
+
+        def save():
+            if current is None:
+                return
+            data = '\n'.join(lines).strip()
+            if current == 'language':
+                language.append((location, data))
+            else:
+                grouped[current].append((location, data))
+
+        for line in item.get('answer', '').splitlines():
+            match = HEADING_RE.match(line)
+            next_section = None
+            inline = ''
+            if match:
+                title = normalize_heading(match.group('title'))
+                if title == 'мовна експертиза':
+                    next_section = 'language'
+                elif title in HEADING_MAP:
+                    next_section = HEADING_MAP[title]
+                inline = (match.group('inline') or '').strip()
+            if next_section is not None:
+                save()
+                current = next_section
+                lines = [inline] if inline else []
+                recognized = True
+            elif current is not None:
+                lines.append(line)
+        save()
+        if not recognized:
+            unrecognized.append((location, item.get('answer', '')))
+    return grouped, language, unrecognized
+
+
+def text_status(entries):
+    if not entries:
+        return 'Не перевірено'
+    texts = [s.lower() for _, s in entries]
+    explicit = re.compile(
+        r'(?<!не )виявлено (?:суттєв\w* |фактичн\w* |груб\w* )?'
+        r'(?:помилк\w*|недолік|порушенн\w*|невідповідн\w*)|'
+        r'(?:містить|наявна|наявні) (?:помилк\w*|порушенн\w*|невідповідн\w*)'
+    )
+    if any(explicit.search(x) for x in texts):
+        return 'Виявлено'
+    if all('не перевірено' in x or 'не проведено' in x for x in texts):
+        return 'Не перевірено'
+    if any('потребує' in x or 'рекомендац' in x or 'зауваження:' in x or
+           'не перевірено' in x or 'не проведено' in x for x in texts):
+        return 'Потребує перевірки'
+    if all('не виявлено' in x or 'зауважень немає' in x for x in texts):
+        return 'Не виявлено'
+    return 'Потребує перевірки'
+
+
+def visual_status(review):
+    values = list(review.get('visual_results', {}).values())
+    if not values:
+        return 'Не перевірено'
+    if any(v.get('status') == 'Виявлено' for v in values):
+        return 'Виявлено'
+    if any(v.get('status') == 'Потребує перевірки' for v in values):
+        return 'Потребує перевірки'
+    if not review.get('visual_complete'):
+        return 'Потребує перевірки'
+    if all(v.get('status') == 'Немає візуальних об’єктів' for v in values):
+        return 'Не перевірено'
+    return 'Не виявлено'
+
+
+STATUS_MARKER = {
+    'Виявлено': '🔴',
+    'Не виявлено': '🟢',
+    'Потребує перевірки': '🟠',
+    'Не перевірено': '⚪',
+}
+
+
+def review_text_with_retry(chunk, subject, grade, api_key, notify=None):
+    """Transient API 5xx: up to 3 attempts with increasing delays.
+
+    We do not retry quota errors (429), authentication errors or invalid documents.
+    Successful chunks stay in session state; do not pay for them again.
+    """
+    delays = (1.5, 4.0)
+    for attempt in range(len(delays) + 1):
+        if notify:
+            notify('request', attempt + 1, len(delays) + 1, None)
+        try:
+            answer = review_chunk(chunk, subject, grade, api_key)
+            if notify:
+                notify('success', attempt + 1, len(delays) + 1, None)
+            return answer
+        except RuntimeError as exc:
+            message = str(exc)
+            is_transient = any(f'HTTP {code}' in message for code in (500, 502, 503, 504)) or (
+                "Не вдалося з'єднатися" in message or "з'єднатися з Gemini" in message
+            )
+            if not is_transient or attempt == len(delays):
+                if notify:
+                    notify('failed', attempt + 1, len(delays) + 1, message)
+                raise
+            if notify:
+                notify('retry', attempt + 1, len(delays) + 1, message)
+            time.sleep(delays[attempt])
+
+
+
+def build_tz_report(review):
+    """Підготувати звіт за фактично перевіреними вимогами ТЗ."""
+    volume = review.get('tz_volume') or {}
+    extent = volume.get('extent') or {}
+    checks = volume.get('checks') or []
+
+    
+    sections = [{
+        'heading': 'Перевірка фактичного обсягу матеріалу',
+        'paragraphs': [
+            f"Формат: {extent.get('format', 'Не встановлено')}",
+            (
+                f"Фактичний обсяг: {extent.get('count')} "
+                f"{'сторінок' if extent.get('format') == 'PDF' else 'слайдів'}"
+                if extent.get('count') is not None
+                else "Фактичний обсяг: не встановлено"
+            ),
+            f"Метод визначення: {extent.get('method', 'Не встановлено')}",
+        ],
+    }]
+
+
+    if checks:
+        sections.append({
+            'heading': 'Відповідність окремим положенням ТЗ',
+            'paragraphs': [
+                {
+                    'Пункт ТЗ': check.get('clause', ''),
+                    'Вимога': check.get('requirement', ''),
+                    'Фактичний обсяг': check.get('count', ''),
+                    'Результат': check.get('status', ''),
+                    'Обґрунтування': check.get('explanation', ''),
+                }
+                for check in checks
+            ],
+        })
+
+    if volume.get('note'):
+        sections.append({
+            'heading': 'Примітки та обмеження перевірки',
+            'paragraphs': [volume['note']],
+        })
+
+    sections.append({
+        'heading': 'Статус перевірки',
+        'paragraphs': [
+            'Це частковий звіт: перевірено лише обсяг документа. '
+            'Інші вимоги технічного завдання ще не оцінено.'
+        ],
+    })
+
+    return {
+        'title': 'Звіт про перевірку відповідності технічному завданню',
+        'metadata': {
+            'Файл': review.get('name', ''),
+            'Предмет': review.get('subject', ''),
+            'Клас': review.get('grade', ''),
+        },
+        'sections': sections,
+    }
+
+
+def render_report(review):
+    grouped, language, unrecognized = group_ai_sections(review['results'])
+    report = [
+        '# Результати попередньої експертизи',
+        f"**Файл:** {review['name']}",
+        f"**Предмет:** {review['subject']}",
+        f"**Клас:** {review['grade']}",
+        '**Обмеження:** Статуси текстової експертизи визначено за відповідями ШІ; '
+        'вони потребують перевірки фахівцем.',
+    ]
+    st.caption(f"Текстових частин: {len(review['results'])}/{len(review['chunks'])} · "
+               f"Візуальних елементів: {len(review.get('visual_results', {}))}/"
+               f"{review.get('visual_total', '—')}")
+    # Не маскуємо збій Gemini під 12 експертних статусів «Не перевірено».
+    if not review['results'] and not review.get('visual_results'):
+        message = ('Експертизу цього документа НЕ проведено. '
+                   'Немає жодної успішної відповіді Gemini. '
+                   'Причина зазначена вище; після усунення помилки натисніть загальну кнопку повторно.')
+        st.error(message)
+        report.append('**Статус документа:** Помилка аналізу — експертизу не проведено.')
+        for error in dict.fromkeys(review.get('errors', [])):
+            report.append(f'- Технічна помилка: {error}')
+        return '\n\n'.join(report)
+    if not review.get('text_complete') or not review.get('visual_complete'):
+        st.warning('Експертиза не повністю завершена. Показано наявні результати; '
+                   'для продовження можна повторно натиснути загальну кнопку.')
+
+    for idx, title in enumerate(CRITERIA):
+        entries = grouped[idx]
+        status = visual_status(review) if idx == 7 else text_status(entries)
+        marker = STATUS_MARKER[status]
+        report.append(f'## {title} — {status}')
+        with st.expander(f'{marker} {title} — {status}'):
+            if idx == 7:
+                visual_results = review.get('visual_results', {})
+                if not visual_results:
+                    st.info('Візуальних результатів ще немає.')
+                    report.append('Візуальну перевірку не завершено.')
+                for visual in visual_results.values():
+                    location = visual.get('location', '')
+                    summary = visual.get('summary', '')
+                    st.markdown(f'**{location} — {visual.get("status", "Не перевірено")}**')
+                    st.write(summary)
+                    report.append(f'**{location}:** {summary}')
+                    for finding in visual.get('findings', []):
+                        issue = finding.get('issue', '')
+                        advice = finding.get('recommendation', '')
+                        obj = finding.get('object', 'Об’єкт')
+                        st.markdown(f'- **{obj}:** {issue}  **Рекомендація:** {advice}')
+                        report.append(f'- **{obj}:** {issue}. **Рекомендація:** {advice}')
+                for note in review.get('visual_notes', []):
+                    st.warning(note)
+                    report.append(f'**Обмеження:** {note}')
+            elif not entries:
+                st.caption('У відповіді ШІ немає висновку за цим критерієм.')
+                report.append('Результат не сформовано.')
+            else:
+                for location, content in entries:
+                    st.caption(location)
+                    st.markdown(content)
+                    report.append(f'**{location}**\n\n{content}')
+
+    report.append('## Мовна експертиза')
+    with st.expander('📝 Мовна експертиза — усі сторінки'):
+        if not language:
+            st.info('Результатів мовної експертизи немає.')
+        for location, content in language:
+            st.caption(location)
+            st.markdown(content)
+            report.append(f'**{location}**\n\n{content}')
+
+    if unrecognized:
+        st.warning('Частина відповіді ШІ не розподілилася за категоріями.')
+        report.append('## Нерозпізнані частини відповіді')
+        with st.expander('Нерозпізнані відповіді'):
+            for location, content in unrecognized:
+                st.caption(location)
+                st.markdown(content)
+                report.append(f'**{location}**\n\n{content}')
+
+    report.append('*Результат є попереднім ШІ-аналізом, а не офіційним експертним висновком.*')
+    return '\n\n'.join(report)
+
+
+st.title('Аналіз навчальних посібників')
+st.caption('Один запуск — мовна, науково-педагогічна та візуальна експертиза PDF, DOCX і презентацій PPTX')
+st.warning('Завантажуйте лише матеріали, передавання яких до Gemini API дозволено. '
+           'Не завантажуйте конфіденційні документи або персональні дані.')
+st.markdown(f'Нормативне джерело: [Український правопис (2026)]({PRAVOPYS_URL})')
+
+st.header('1. Відомості про матеріали')
 subject = st.text_input('Навчальний предмет')
 grade = st.selectbox('Клас', list(range(5, 13)))
-kind = st.selectbox('Тип', ['Навчальний посібник', 'Навчально-методичний посібник', 'Комплект матеріалів', 'Окремий урок'])
-
-st.header('2. Документ')
-file = st.file_uploader('PDF або DOCX', type=['pdf', 'docx'])
-if file and st.button('Перевірити матеріал', type='primary'):
-    try:
-        blocks, hyperlinks = extract_document(file)
-        findings, chars = analyze(blocks, hyperlinks)
-        st.header('3. Результати')
-        st.write(f'**{name or file.name}** · {subject or "Предмет не зазначено"} · {grade} клас · {kind}')
-        a, b, c = st.columns(3)
-        a.metric('Символів', chars)
-        b.metric('Текстових блоків', len(blocks))
-        c.metric('Зауважень для перевірки', len(findings))
-        if not blocks:
-            st.warning('Текст не витягнуто. Можливо, PDF містить скановані сторінки.')
-        if findings:
-            categories = sorted({item['Категорія'] for item in findings})
-            selected = st.multiselect('Категорії', categories, default=categories)
-            st.dataframe([f for f in findings if f['Категорія'] in selected],
-                         use_container_width=True, hide_index=True)
-            st.download_button('Завантажити повний реєстр (CSV)', csv_bytes(findings),
-                               file_name='review_findings.csv', mime='text/csv')
-        elif blocks:
-            st.info('За наявними евристичними правилами сигналів не знайдено. Це не означає, що помилок немає.')
-        st.caption('Домен .ru / .рф позначається для ручної перевірки, а не автоматично визнається забороненим. DOI та назви видавців потребують окремого бібліографічного аналізу. Наукова достовірність цим прототипом не встановлюється.')
-    except Exception as exc:
-        st.error(f"Помилка оброблення документа: {type(exc).__name__}: {exc}")
-        st.exception(exc)
+kind = st.selectbox('Тип', [
+    'Навчальний посібник', 'Навчально-методичний посібник',
+    'Комплект матеріалів', 'Окремий урок',
+])
 
 
-# ==========================================
-# ШІ-АГЕНТ ЕКСПЕРТИЗИ НАВЧАЛЬНИХ ПОСІБНИКІВ
-# ==========================================
+st.header('2. Завантаження матеріалів')
 
+# Ідентифікація уроку, до якого належать завантажені матеріали.
+lesson_title = st.text_input(
+    'Назва або номер уроку',
+    placeholder='Наприклад: Урок 2. Чисельність населення України',
+    help='Усі файли поточного завантаження належать до цього уроку.',
+    key='lesson_title',
+)
 
-# ==========================================
-# ПОВНА АВТОМАТИЧНА ЕКСПЕРТИЗА ПОСІБНИКА
-# ==========================================
+mode = st.radio(
+    'Спосіб завантаження',
+    ['Окремі файли', 'Папка', 'ZIP-архів'],
+    horizontal=True,
+)
 
-st.divider()
-st.header("4. Повна експертиза посібника")
+if mode == 'Папка':
+    uploads = st.file_uploader(
+        'Оберіть папку з PDF, DOCX і PPTX',
+        type=['pdf', 'docx', 'pptx'],
+        accept_multiple_files='directory',
+        key='folder_upload',
+    )
+elif mode == 'ZIP-архів':
+    uploads = st.file_uploader(
+        'Завантажте ZIP із PDF, DOCX і PPTX',
+        type=['zip'],
+        key='zip_upload',
+    )
+else:
+    uploads = st.file_uploader(
+        'Один або кілька PDF/DOCX/PPTX',
+        type=['pdf', 'docx', 'pptx'],
+        accept_multiple_files=True,
+        key='files_upload',
+    )
 
-if "ai_review" not in st.session_state:
-    st.session_state.ai_review = None
+try:
+    documents, upload_notes = selected_documents(mode, uploads)
+except Exception as exc:
+    documents, upload_notes = [], [f'Помилка завантаження: {exc}']
 
-if file is not None:
+for note in upload_notes:
+    st.warning(note)
 
-    document_id = hashlib.sha256(
-        file.getvalue()
-    ).hexdigest()
+if documents:
+    st.write(f'Обрано документів: **{len(documents)}**')
+    st.caption(' · '.join(d['name'] for d in documents))
 
-    review = st.session_state.ai_review
+    
+    st.markdown('**Автоматично визначені типи матеріалів**')
 
-    # Новий документ або змінені параметри
-    if review and (
-        review["document_id"] != document_id
-        or review["subject"] != subject
-        or review["grade"] != grade
-    ):
-        st.session_state.ai_review = None
-        review = None
+    component_options = {
+        'Не визначено': None,
+        'Робочий аркуш учнівства': 'worksheet',
+        'Презентація': 'presentation',
+        'Посібник учителя': 'teacher_guide',
+    }
 
-    if st.button(
-        "Розпочати / продовжити повну експертизу",
-        type="primary"
-    ):
+    component_labels = {
+        value: label
+        for label, value in component_options.items()
+    }
 
-        api_key = st.secrets.get("GEMINI_API_KEY")
+    def detect_component(filename):
+        name = filename.replace('\\', '/').rsplit('/', 1)[-1].lower()
+        name = name.replace('_', ' ').replace('-', ' ')
+        name = ' '.join(name.split())
 
-        if not api_key:
-            st.error(
-                "Не знайдено GEMINI_API_KEY "
-                "у налаштуваннях Streamlit Secrets."
-            )
+        if any(word in name for word in (
+            'робочий аркуш',
+            'робочого аркуша',
+            'робочий зошит',
+            'worksheet',
+        )):
+            return 'worksheet'
 
-        else:
-            try:
+        if any(word in name for word in (
+            'посібник вчителя',
+            'посібник учителя',
+            'методичний посібник',
+            'teacher guide',
+        )):
+            return 'teacher_guide'
 
-                if review is None:
+        if any(word in name for word in (
+            'презентація',
+            'презентац',
+            'presentation',
+            'слайди',
+        )):
+            return 'presentation'
 
-                    blocks_ai, _ = extract_document(file)
+        if name.endswith('.pptx'):
+            return 'presentation'
 
-                    chunks = build_chunks(blocks_ai)
+        return None
 
-                    review = {
-                        "document_id": document_id,
-                        "subject": subject,
-                        "grade": grade,
-                        "chunks": chunks,
-                        "results": {}
-                    }
+    for document in documents:
+        filename = document['name']
+        detected_type = detect_component(filename)
 
-                    st.session_state.ai_review = review
+        document['component'] = detected_type
+        document['lesson_title'] = lesson_title.strip()
 
-                chunks = review["chunks"]
-                results = review["results"]
-
-                if not chunks:
-                    st.warning(
-                        "У документі не знайдено "
-                        "тексту для аналізу."
-                    )
-
-                else:
-
-                    
-                    start_time = time.monotonic()
-                    total = len(chunks)
-
-                    progress = st.progress(
-                        len(results) / total,
-                        text="Підготовка експертизи..."
-                    )
-
-                    status = st.empty()
-                    elapsed = st.empty()
-
-                    for chunk in chunks:
-
-                        number = str(chunk["number"])
-
-                        if number in results:
-                            continue
-
-                        status.info(
-                            "Виконується аналіз навчального "
-                            "матеріалу. Зачекайте на відповідь..."
-                        )
-
-                        response = review_chunk(
-                            chunk,
-                            review["subject"],
-                            review["grade"],
-                            api_key
-                        )
-
-                        results[number] = {
-                            "location": chunk["location"],
-                            "answer": response["answer"],
-                            "model": response["model"]
-                        }
-
-                        done = len(results)
-                        percent = int(done / total * 100)
-
-                        progress.progress(
-                            done / total,
-                            text=f"Виконано {percent}%"
-                        )
-
-                        seconds = int(
-                            time.monotonic() - start_time
-                        )
-
-                        elapsed.caption(
-                            f"Час поточного запуску: "
-                            f"{seconds // 60} хв "
-                            f"{seconds % 60} с"
-                        )
-
-                    status.success(
-                        "Усі матеріали опрацьовано."
-                    )
-
-                    st.success(
-                        "Експертизу завершено!"
-                    )
-
-            except Exception as exc:
-
-                st.error(
-                    f"Не вдалося завершити аналіз: {exc}"
-                )
-
-                st.info(
-                    "Успішно отримані результати "
-                    "збережені в поточній сесії. "
-                    "Натисніть кнопку повторно, "
-                    "щоб продовжити перевірку."
-                )
-
-    review = st.session_state.ai_review
-
-    if review:
-
-        chunks = review["chunks"]
-        results = review["results"]
-
-        # Показуємо звіт лише після
-        # опрацювання всього документа
-        completed = (
-            len(chunks) > 0
-            and len(results) == len(chunks)
+        label = component_labels.get(
+            detected_type, 'Не визначено'
         )
 
-        if completed:
+        if detected_type is None:
+            st.warning(
+                f'{filename} — тип не вдалося визначити автоматично.'
+            )
+        else:
+            st.caption(f'{filename} — {label}')
 
-            # Групуємо відповіді за НАЗВАМИ розділів, а не за їхнім
-            # порядковим номером: Gemini може додати вступні розділи.
-            criteria = [
-                "Логіко-семантична експертиза",
-                "Наукова та фактологічна експертиза",
-                "Педагогічна та методична експертиза",
-                "Нормативна експертиза",
-                "Антидискримінаційна експертиза",
-                "Психологічна та вікова експертиза",
-                "Інклюзивність та доступність",
-                "Візуальна та графічна експертиза",
-                "Академічна доброчесність та джерела",
-                "Безпечність навчальної діяльності",
-                "Цифрові та інтерактивні ресурси",
-                "Підсумкова комплексна оцінка",
-            ]
-            grouped = {index: [] for index in range(1, 13)}
-            language_parts = []
-            unrecognized_parts = []
-
-            # Підтримуємо заголовки виду:
-            # ### 3. Логіко-семантична експертиза
-            # **3. Логіко-семантична експертиза:**
-            # 1. Логіко-семантична експертиза: текст
-            section_pattern = re.compile(
-                r"^\s*(?:#{1,6}\s*)?(?:\*\*)?"
-                r"(?:\d{1,2}\.\s*)?"
-                r"(?P<title>[^\n:]{4,130}?)"
-                r"(?:\*\*)?\s*(?::\s*(?P<inline>.*))?$"
+    # Ручне виправлення потрібне лише у виняткових випадках.
+    with st.expander('Виправити тип матеріалу, якщо визначено неправильно'):
+        for document in documents:
+            filename = document['name']
+            current_type = document['component']
+            current_label = component_labels.get(
+                current_type, 'Не визначено'
             )
 
-            def normalize_heading(value):
-                value = re.sub(r"[\*_`#]", "", value).strip()
-                value = re.sub(r"\s+", " ", value)
-                return value.lower().rstrip(" :.")
+            selected_type = st.selectbox(
+                f'Тип матеріалу: {filename}',
+                options=list(component_options.keys()),
+                index=list(component_options.keys()).index(current_label),
+                key='component_override_' + hashlib.md5(
+                    document['key'].encode('utf-8')
+                ).hexdigest(),
+            )
 
-            heading_to_index = {
-                normalize_heading(title): idx
-                for idx, title in enumerate(criteria, 1)
-            }
-            heading_to_index.update({
-                "цифрові та інтерактивні навчальні ресурси": 11,
-                "академічна доброчесність та використання джерел": 9,
-            })
-            language_heading = "мовна експертиза"
+            document['component'] = component_options[selected_type]
 
-            for number in sorted(results, key=lambda value: int(value)):
-                result = results[number]
-                answer = result["answer"]
-                location = result["location"]
-                current = None
-                collected = []
-                recognized_any = False
+st.caption(
+    'За один пакет: до 8 документів по 15 МБ. '
+    'При великій кількості сторінок може знадобитися '
+    'повторне натискання для продовження незавершеного аналізу.'
+)
 
-                def save_section():
-                    if current is None:
-                        return
-                    description = "\n".join(collected).strip()
-                    if current == "language":
-                        language_parts.append((location, description))
+
+# Групування версій навчальних матеріалів.
+# Підтримується будь-яка кількість файлів, включно з одним.
+
+material_groups = {}
+
+for document in documents:
+    filename = document['name'].replace('\\', '/')
+    parts = filename.rsplit('/', 1)
+
+    folder = parts[0].lower() if len(parts) > 1 else ''
+    basename = parts[-1]
+
+    stem = basename.rsplit('.', 1)[0]
+    stem = ' '.join(
+        stem.lower().replace('_', ' ').replace('-', ' ').split()
+    )
+
+    component = document.get('component')
+    group_key = (folder, stem, component)
+
+    material_groups.setdefault(group_key, []).append(document)
+
+if documents:
+    st.markdown('**Групування навчальних матеріалів**')
+
+    for group in material_groups.values():
+        filenames = [item['name'] for item in group]
+
+        if len(group) == 1:
+            st.caption(f'Окремий матеріал: {filenames[0]}')
+        else:
+            st.success(
+                f'Версії одного матеріалу: '
+                + ' | '.join(filenames)
+            )
+
+
+if 'batch_reviews' not in st.session_state:
+    st.session_state.batch_reviews = {}
+
+# Стан кожного документа не змішується з іншими; перезапуск відбувається лише за зміни файлу / параметрів.
+active_keys = [d['key'] + ':' + str(grade) + ':' + subject for d in documents]
+
+st.header('3. Повна експертиза')
+if st.button('Розпочати / продовжити повну експертизу всіх документів',
+             type='primary', disabled=not documents):
+    api_key = st.secrets.get('GEMINI_API_KEY')
+    if not api_key:
+        st.error('У Streamlit Secrets не налаштовано GEMINI_API_KEY. Запити не виконувалися.')
+    else:
+        visual_calls = 0
+        run_had_errors = False
+        run_started = time.monotonic()
+        total_documents = len(documents)
+        overall = st.progress(0.0, text=f'Пакет: 0/{total_documents} документів завершено')
+
+        # Журнал залишається на екрані після закінчення запуску.
+        with st.status('Експертиза запущена — підготовка документів', expanded=True) as run_status:
+            st.caption('Поки Gemini не повернув відповідь, з’єднання неможливо вважати успішним. '
+                       'Кожен HTTP-запит має тайм-аут; за тимчасової помилки будуть показані повторні спроби.')
+            event_log = st.container(height=240)
+            def log_event(label, level='info'):
+                elapsed = int(time.monotonic() - run_started)
+                timestamp = f'{elapsed // 60:02d}:{elapsed % 60:02d}'
+                with event_log:
+                    if level == 'error':
+                        st.error(f'[{timestamp}] {label}')
+                    elif level == 'warning':
+                        st.warning(f'[{timestamp}] {label}')
+                    elif level == 'success':
+                        st.success(f'[{timestamp}] {label}')
                     else:
-                        grouped[current].append((location, description))
+                        st.write(f'[{timestamp}] {label}')
+            
+            # Повторно використовуємо результати для точно
+            # однакових текстових частин без нового запиту до Gemini.
+            def text_fingerprint(chunk):
+                content = (
+                    str(grade) + '\0'
+                    + str(subject) + '\0'
+                    + chunk['text']
+                )
+                return hashlib.sha256(
+                    content.encode('utf-8')
+                ).hexdigest()
 
-                for line in answer.splitlines():
-                    match = section_pattern.match(line)
-                    section_id = None
-                    inline_text = ""
-                    if match:
-                        title = normalize_heading(match.group("title"))
-                        if title == language_heading:
-                            section_id = "language"
+            text_result_cache = {}
+
+            for saved_review in st.session_state.batch_reviews.values():
+                if (
+                    saved_review.get('subject') != subject
+                    or saved_review.get('grade') != grade
+                ):
+                    continue
+
+                saved_results = saved_review.get('results', {})
+
+                for saved_chunk in saved_review.get('chunks', []):
+                    saved_result = saved_results.get(
+                        str(saved_chunk['number'])
+                    )
+
+                    if saved_result and saved_result.get('answer'):
+                        fingerprint = text_fingerprint(saved_chunk)
+                        text_result_cache[fingerprint] = saved_result
+
+
+            for index, doc in enumerate(documents):
+                key = active_keys[index]
+                document_started = time.monotonic()
+                doc_no = index + 1
+                filename = doc['name']
+                run_status.update(label=f'Документ {doc_no}/{total_documents}: {filename}', state='running')
+                log_event(f'Розпочато документ {doc_no}/{total_documents}: {filename}')
+                current_stage = st.empty()
+                document_progress = st.progress(0.0, text='Підготовка документа…')
+
+                def update_document(fraction, label):
+                    # Оціночна частка роботи одного документа, НЕ показник стану сервера Gemini.
+                    fraction = min(max(float(fraction), 0.0), 1.0)
+                    document_progress.progress(fraction, text=label)
+                    current_stage.info(label)
+                    overall.progress((index + fraction) / total_documents,
+                                     text=f'Пакет: документ {doc_no}/{total_documents} · {int(fraction * 100)}% етапів')
+
+                try:
+                    update_document(0.02, 'Читання документа та підготовка тексту…')
+                    review = st.session_state.batch_reviews.get(key)
+                    if review is None:
+                        blocks, links = extract_document(doc['file'])
+                        chunks = build_chunks(blocks)
+                        findings, _ = analyze(blocks, links)
+                        
+                        review = {
+                            'name': filename,
+                            'subject': subject,
+                            'grade': grade,
+                            'kind': kind,
+                            'lesson_title': lesson_title.strip(),
+                            'chunks': chunks,
+                            'results': {},
+                            'heuristic_findings': findings,
+                            'visual_results': {},
+                            'visual_notes': [],
+                            'visual_total': 0,
+                            'text_complete': False,
+                            'visual_complete': False,
+                            'errors': [],
+                        }
+                        st.session_state.batch_reviews[key] = review
+
+                    review['errors'] = []
+                    review['lesson_title'] = lesson_title.strip()
+
+                    
+                    # Фактичний обсяг файлу визначається програмно, без Gemini.
+                    file_bytes = doc['file'].getvalue()
+                    review['tz_volume'] = {
+                        'extent': count_extent(filename, file_bytes),
+                        'checks': [],
+                        'note': 'Тип матеріалу для перевірки ТЗ ще не визначено.',
+                    }
+                    
+                   
+                    # Перевіряємо обсяг відповідно до типу,
+                    # який користувач вибрав для цього файлу.
+                    component = doc.get('component')
+
+                    if component:
+                        review['tz_volume'] = check_file_volume(
+                            filename,
+                            file_bytes,
+                            component=component,
+                        )
+
+                    
+                    log_event(
+                        f"Обсяг файлу: {review['tz_volume']['extent']['count']} "
+                        f"{review['tz_volume']['extent']['unit']}; "
+                        f"формат {review['tz_volume']['extent']['format']}."
+                        if review['tz_volume']['extent']['count'] is not None
+                        else 'Точну кількість сторінок DOCX не встановлено.',
+                        'info',
+                    )
+
+                    total_text = len(review['chunks'])
+                    total_saved = len(review['results'])
+                    log_event(f'Текст: {total_saved}/{total_text} частин уже збережено.')
+
+                    def text_notice(event, attempt, maximum, error):
+                        if event == 'request':
+                            label = (f'Очікування Gemini: текстова частина {chunk_no}/{total_text}, '
+                                     f'спроба {attempt}/{maximum}…')
+                            update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)), label)
+                            log_event(label)
+                        elif event == 'retry':
+                            log_event(f'Gemini не відповів успішно ({error}). '
+                                      f'Повторна спроба {attempt + 1}/{maximum} після паузи.', 'warning')
+                        elif event == 'failed':
+                            log_event(f'Запит до Gemini не завершився: {error}', 'error')
+                        elif event == 'success':
+                            log_event(f'Gemini відповів на текстову частину {chunk_no}/{total_text}.', 'success')
+
+                    for chunk in review['chunks']:
+                        ckey = str(chunk['number'])
+                        chunk_no = chunk['number']
+                        if ckey in review['results']:
+                            continue
+                       
+                        fingerprint = text_fingerprint(chunk)
+                        cached_result = text_result_cache.get(fingerprint)
+
+                        if cached_result:
+                            result = cached_result
+                            log_event(
+                                f'Текстова частина {chunk_no}: '
+                                'використано збережений результат без Gemini.',
+                                'success',
+                            )
                         else:
-                            section_id = heading_to_index.get(title)
-                        inline_text = (match.group("inline") or "").strip()
-
-                    if section_id is not None:
-                        save_section()
-                        current = section_id
-                        collected = [inline_text] if inline_text else []
-                        recognized_any = True
-                    elif current is not None:
-                        collected.append(line)
-                save_section()
-                if not recognized_any:
-                    unrecognized_parts.append((location, answer))
-
-            def category_status(entries):
-                """Консервативний статус за текстом, не нормативний висновок."""
-                if not entries:
-                    return "Не перевірено"
-                texts = [text.lower() for _, text in entries]
-                explicit_issue = re.compile(
-                    r"(?<!не )виявлено (?:суттєв\w* |фактичн\w* |"
-                    r"груб\w* |мовн\w* )?(?:помилк\w*|недолік|"
-                    r"порушенн\w*|невідповідн\w*)|"
-                    r"(?:містить|наявна|наявні) (?:помилк\w*|"
-                    r"порушенн\w*|невідповідн\w*)"
-                )
-                if any(explicit_issue.search(text) for text in texts):
-                    return "Виявлено"
-                if all(
-                    "не перевірено" in text or "не проведено" in text
-                    for text in texts
-                ):
-                    return "Не перевірено"
-                if any(
-                    "потребує" in text or "рекомендовано перевірити" in text
-                    or "не проведено" in text or "не перевірено" in text
-                    for text in texts
-                ):
-                    return "Потребує перевірки"
-                if all(
-                    "не виявлено" in text or "зауважень немає" in text
-                    for text in texts
-                ):
-                    return "Не виявлено"
-                return "Потребує перевірки"
-
-            status_icons = {
-                "Виявлено": "🔴",
-                "Не виявлено": "🟢",
-                "Потребує перевірки": "🟠",
-                "Не перевірено": "⚪",
-            }
-            report_parts = [
-                "# Результати попередньої експертизи навчального посібника",
-                f"**Назва:** {name or file.name}",
-                f"**Предмет:** {review['subject']}",
-                f"**Клас:** {review['grade']}",
-                "*Статуси встановлено попередньо за текстом відповідей ШІ.*",
-            ]
-
-            st.subheader("Зведені результати експертизи")
-            for index, title in enumerate(criteria, 1):
-                entries = grouped[index]
-                status_text = category_status(entries)
-                marker = status_icons[status_text]
-                report_parts.append(
-                    f"## {title} — {marker} {status_text}"
-                )
-                with st.expander(f"{marker} {title} — {status_text}"):
-                    if not entries:
-                        st.write("У відповідях ШІ немає даних за цим напрямом.")
-                        report_parts.append("Даних за напрямом немає.")
-                    else:
-                        for location, description in entries:
-                            st.caption(location)
-                            st.markdown(description)
-                            report_parts.append(
-                                f"**Місце:** {location}\n\n{description}"
+                            result = review_text_with_retry(
+                                chunk,
+                                subject,
+                                grade,
+                                api_key,
+                                notify=text_notice,
                             )
 
-            if unrecognized_parts:
-                st.warning(
-                    "Частину відповідей ШІ не вдалося розподілити за "
-                    "критеріями. Оригінальний текст збережено нижче."
-                )
-                report_parts.append("## Нерозпізнані відповіді ШІ")
-                with st.expander("Нерозпізнані відповіді — перевірити"):
-                    for location, original in unrecognized_parts:
-                        st.caption(location)
-                        st.markdown(original)
-                        report_parts.append(
-                            f"**Місце:** {location}\n\n{original}"
+                        review['results'][ckey] = {
+                            'location': chunk['location'],
+                            'answer': result['answer'],
+                            'model': result.get('model', ''),
+                        }
+
+                        text_result_cache[fingerprint] = (
+                            review['results'][ckey]
                         )
 
-            report_parts.append("## Мовна експертиза")
-            with st.expander("📝 Мовна експертиза — усі сторінки"):
-                if language_parts:
-                    for location, description in language_parts:
-                        st.caption(location)
-                        st.markdown(description)
-                        report_parts.append(
-                            f"**Місце:** {location}\n\n{description}"
+                        update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)),
+                                        f'Текст перевірено: {len(review["results"])}/{total_text} частин')
+                    review['text_complete'] = len(review['results']) == total_text
+                    if not review['chunks']:
+                        review['errors'].append('Текст не витягнуто; можливо, це сканований PDF.')
+                        log_event('Текст із документа не витягнуто; перевіряємо можливість візуального аналізу.', 'warning')
+
+                    update_document(0.65, 'Підготовка зображень, графіків і слайдів…')
+                    
+                    # Кеш візуальних результатів у поточному сеансі.
+                    if 'visual_cache' not in st.session_state:
+                        st.session_state.visual_cache = {}
+
+                    def visual_fingerprint(item):
+                        digest = hashlib.sha256()
+                        digest.update(str(subject).encode('utf-8'))
+                        digest.update(str(grade).encode('utf-8'))
+                        digest.update(item['mime_type'].encode('utf-8'))
+                        digest.update(
+                            item.get('context', '').encode('utf-8')
                         )
+                        digest.update(item['data'])
+                        return digest.hexdigest()
+
+                    visual_items, notes = collect_visual_items(doc['file'])
+                    review['visual_total'] = len(visual_items)
+                    review['visual_notes'] = notes
+                    total_visual = len(visual_items)
+                    log_event(f'Візуальні об’єкти: {len(review["visual_results"])}/{total_visual} уже перевірено.')
+
+                    def visual_notice(event, attempt, maximum, error):
+                        if event == 'request':
+                            label = (f'Очікування Gemini: візуальний пакет до об’єкта '
+                                     f'{visual_no}/{total_visual}, спроба {attempt}/{maximum}…')
+                            update_document(0.65 + 0.30 * (len(review['visual_results']) / max(total_visual, 1)), label)
+                            log_event(label)
+                        elif event == 'retry':
+                            log_event(f'Помилка Gemini ({error}). '
+                                      f'Повторна спроба {attempt + 1}/{maximum} після паузи.', 'warning')
+                        elif event == 'failed':
+                            log_event(f'Візуальний аналіз не завершився: {error}', 'error')
+                        elif event == 'success':
+                            log_event(f'Gemini відповів на візуальний пакет (до {visual_no}/{total_visual}).', 'success')
+
+                    # Групуємо ще не перевірені зображення по два: менше HTTP-запитів
+                    # без вилучення жодного зображення чи змішування висновків.
+                   
+                    remaining = []
+
+                    for item in visual_items:
+                        if item['id'] in review['visual_results']:
+                            continue
+
+                        fingerprint = visual_fingerprint(item)
+                        cached = st.session_state.visual_cache.get(
+                            fingerprint
+                        )
+
+                        if cached is not None:
+                            review['visual_results'][item['id']] = {
+                                'location': item['location'],
+                                **cached,
+                            }
+                            log_event(
+                                f"{item['location']}: використано кеш "
+                                'без запиту до Gemini.',
+                                'success',
+                            )
+                        else:
+                            remaining.append(item)
+
+                    for offset in range(0, len(remaining), 2):
+                        remaining_budget = MAX_VISUAL_PER_CLICK - visual_calls
+                        if remaining_budget <= 0:
+                            log_event('Досягнуто обмеження на кількість візуальних об’єктів за запуск.', 'warning')
+                            break
+                        batch = remaining[offset:offset + min(2, remaining_budget)]
+                        visual_no = min(total_visual,
+                                        len(review['visual_results']) + len(batch))
+                        log_event(f'Візуальний пакет: {len(batch)} зображення; '
+                                  f'перевірено {len(review["visual_results"])}/{total_visual}.')
+                        batch_results = review_visual_batch(
+                            batch, subject, grade, api_key, notify=visual_notice
+                        )
+                        for item in batch:
+                            review['visual_results'][item['id']] = {
+                                'location': item['location'], **batch_results[item['id']],
+                            }
+                          
+                            fingerprint = visual_fingerprint(item)
+                            st.session_state.visual_cache[fingerprint] = (
+                                batch_results[item['id']]
+                            )
+
+                        visual_calls += len(batch)
+                        update_document(0.65 + 0.30 * (len(review['visual_results']) / max(total_visual, 1)),
+                                        f'Зображення перевірено: {len(review["visual_results"])}/{total_visual}')
+
+                    
+                    # Завершеність аналізу отриманих візуальних об'єктів.
+                    review['visual_complete'] = (
+                        len(review['visual_results']) == len(visual_items)
+                    )
+
+                    # Окремо фіксуємо обмеження повноти експертизи.
+                    review['visual_limitations'] = [
+                        str(note) for note in notes
+                        if any(
+                            marker in str(note).lower()
+                            for marker in (
+                                'пропущено',
+                                'не підтримано',
+                                'не візуалізовано',
+                            )
+                        )
+                    ]
+
+                    if not visual_items:
+                        review['visual_complete'] = False
+                        review['errors'].append(
+                            'Візуальні об’єкти для аналізу не отримано. '
+                            'Потрібна перевірка причин.'
+                        )
+
+                    elif not review['visual_complete']:
+                        review['errors'].append(
+                            'Візуальна експертиза отриманих об’єктів '
+                            'не завершена; можна продовжити.'
+                        )
+
+                    if review['visual_limitations']:
+                        log_event(
+                            'Є обмеження повноти візуальної експертизи: '
+                            + '; '.join(review['visual_limitations']),
+                            'warning',
+                        )
+
+                    update_document(1.0, 'Формування підсумку для документа…')
+                    log_event(f'Документ {doc_no}: текст {len(review["results"])}/{total_text}; '
+                              f'зображення {len(review["visual_results"])}/{total_visual}.', 'success')
+                except Exception as exc:
+                    review = st.session_state.batch_reviews.get(key)
+                    if review is not None:
+                        review['errors'].append(f'{type(exc).__name__}: {exc}')
+                    run_had_errors = True
+                    log_event(f'Помилка для {filename}: {type(exc).__name__}: {exc}', 'error')
+                    current_stage.error(f'Документ призупинено: {exc}')
+                    if '429' in str(exc) or '503' in str(exc):
+                        log_event('Пакет призупинено через помилку Gemini; '
+                                  'успішні частини збережено.', 'warning')
+                        break
+                finally:
+                    elapsed_doc = int(time.monotonic() - document_started)
+                    log_event(f'Час обробки документа: {elapsed_doc} с.')
+
+            all_complete = all(
+                st.session_state.batch_reviews.get(k, {}).get('text_complete') and
+                st.session_state.batch_reviews.get(k, {}).get('visual_complete')
+                for k in active_keys
+            )
+            if run_had_errors:
+                run_status.update(label='Експертиза призупинена: є помилки API або файлів',
+                                  state='error', expanded=True)
+                st.warning('Показано журнал помилок. Успішні частини збережено, '
+                           'їх не потрібно перевіряти повторно.')
+            elif all_complete:
+                overall.progress(1.0, text=f'Пакет завершено: {total_documents}/{total_documents}')
+                run_status.update(label='Комплексну експертизу пакета завершено',
+                                  state='complete', expanded=False)
+            else:
+                run_status.update(label='Пакет опрацьовано частково', state='complete', expanded=True)
+                st.warning('Частина роботи залишилася незавершеною. '
+                           'Результати збережено; можна продовжити наступним запуском.')
+
+st.header('4. Зведені результати')
+if documents:
+    combined = []
+    downloadable = {}
+    for doc, key in zip(documents, active_keys):
+        review = st.session_state.batch_reviews.get(key)
+        if not review:
+            continue
+        with st.container(border=True):
+            volume = review.get('tz_volume')
+            if volume:
+                extent = volume.get('extent', {})
+                count = extent.get('count')
+                unit = extent.get('unit', '')
+                if count is not None:
+                    st.info(f'Фактичний обсяг документа: {count} {unit}')
                 else:
-                    st.write("Результатів мовного аналізу немає.")
-                    report_parts.append("Результатів мовного аналізу немає.")
+                    st.warning('Точну кількість сторінок не встановлено.')
+            else:
+                st.warning('Підрахунок сторінок ще не виконано для цього документа.')
+            
+            # Результати перевірки обсягу за конкретними пунктами ТЗ.
+            
+            # Результати перевірки обсягу за пунктами ТЗ.
+            if volume:
+                checks = volume.get('checks') or []
 
-            report_parts.extend([
-                "---",
-                "*Результат є попереднім ШІ-аналізом і потребує "
-                "експертної перевірки.*",
-            ])
-            full_report = "\n\n".join(report_parts)
+                if checks:
+                    st.markdown('**Відповідність обсягу вимогам ТЗ**')
 
-            st.download_button(
-                "Завантажити повний звіт",
-                data=full_report.encode("utf-8"),
-                file_name="expert_review.md",
-                mime="text/markdown"
+                    rows = []
+                    for check in checks:
+                        rows.append({
+                            'Пункт ТЗ': check.get('clause', ''),
+                            'Вимога ТЗ': check.get('requirement', ''),
+                            'Фактичний обсяг': check.get('count', ''),
+                            'Результат': check.get('status', ''),
+                            'Обґрунтування': check.get('explanation', ''),
+                        })
+
+                    st.dataframe(
+                        rows,
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+                    if any(
+                        check.get('status') == 'грубе порушення'
+                        for check in checks
+                    ):
+                        st.error(
+                            'Виявлено грубе порушення вимоги ТЗ '
+                            'щодо мінімального обсягу.'
+                        )
+
+                elif volume.get('note'):
+                    st.caption(volume['note'])
+
+            st.subheader(doc['name'])
+            
+            # Підготовка даних другого звіту за ТЗ.
+            tz_report = build_tz_report(review)
+
+            with st.expander('Звіт № 2 — відповідність ТЗ (попередній перегляд)'):
+                st.caption(
+                    'Наразі реалізовано лише перевірку обсягу. '
+                    'Інші вимоги ТЗ ще не перевірено.'
+                )
+                st.markdown(f"**{tz_report['title']}**")
+
+                for section in tz_report['sections']:
+                    st.markdown(f"**{section['heading']}**")
+                    for paragraph in section['paragraphs']:
+                        if isinstance(paragraph, dict):
+                            for label, value in paragraph.items():
+                                st.write(f'{label}: {value}')
+                        else:
+                            st.write(paragraph)
+
+            if review.get('errors'):
+                for error in dict.fromkeys(review['errors']):
+                    st.warning(error)
+            report = render_report(review)
+            downloadable[doc['name']] = report
+            st.download_button(f'Завантажити звіт: {doc["name"]}',
+                               data=report.encode('utf-8'),
+                               file_name=doc['name'].rsplit('/', 1)[-1] + '.review.md',
+                               mime='text/markdown', key='dl_' + hashlib.md5(key.encode()).hexdigest())
+            combined.append(f'# Файл: {doc["name"]}\n\n{report}')
+    
+    if combined:
+        # Наявний зведений звіт за всіма файлами.
+        st.download_button(
+            'Завантажити зведений звіт за всіма файлами',
+            data='\n\n---\n\n'.join(combined).encode('utf-8'),
+            file_name='batch_expert_review.md',
+            mime='text/markdown',
+        )
+
+        # Підготовка двох окремих звітів за уроком.
+        lesson_name = lesson_title.strip() or 'Урок без зазначеної назви'
+
+        expert_parts = [
+            '# Комплексна експертиза навчальних матеріалів',
+            f'**Урок:** {lesson_name}',
+            f'**Предмет:** {subject}',
+            f'**Клас:** {grade}',
+            '**Статус:** Попередня експертиза ШІ',
+        ]
+        expert_parts.extend(combined)
+
+        technical_parts = [
+            '# Перевірка відповідності технічному завданню',
+            f'**Урок:** {lesson_name}',
+            f'**Предмет:** {subject}',
+            f'**Клас:** {grade}',
+            '**Статус:** Часткова перевірка вимог ТЗ',
+        ]
+
+        for doc, key in zip(documents, active_keys):
+            review = st.session_state.batch_reviews.get(key)
+            if not review:
+                continue
+
+            technical_parts.append(f"## Файл: {doc['name']}")
+
+            component_labels = {
+                'worksheet': 'Робочий аркуш учнівства',
+                'presentation': 'Презентація',
+                'teacher_guide': 'Посібник учителя',
+            }
+
+            component = doc.get('component')
+            technical_parts.append(
+                f"**Тип матеріалу:** "
+                f"{component_labels.get(component, 'Не визначено')}"
             )
 
-            st.download_button(
-                "Завантажити дані експертизи (JSON)",
-                data=json.dumps(
-                    review,
-                    ensure_ascii=False,
-                    indent=2
-                ),
-                file_name="expert_review.json",
-                mime="application/json"
-            )
+            tz_report = build_tz_report(review)
+
+            for section in tz_report['sections']:
+                technical_parts.append(
+                    f"### {section['heading']}"
+                )
+
+                for paragraph in section['paragraphs']:
+                    if isinstance(paragraph, dict):
+                        for label, value in paragraph.items():
+                            technical_parts.append(
+                                f"**{label}:** {value}"
+                            )
+                    else:
+                        technical_parts.append(str(paragraph))
+
+        # Кнопки формування двох звітів за уроком.
+        st.markdown('### Звіти за уроком')
+
+        st.download_button(
+            'Звіт № 1 — комплексна експертиза уроку',
+            data='\n\n'.join(expert_parts).encode('utf-8'),
+            file_name='lesson_expert_report.md',
+            mime='text/markdown',
+            key='download_lesson_expert',
+        )
+
+        st.download_button(
+            'Звіт № 2 — відповідність ТЗ',
+            data='\n\n'.join(technical_parts).encode('utf-8'),
+            file_name='lesson_tz_report.md',
+            mime='text/markdown',
+            key='download_lesson_tz',
+        )
+
+else:
+    st.caption('Завантажте матеріали, щоб запустити експертизу.')
+
+    
