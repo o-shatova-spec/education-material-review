@@ -684,7 +684,8 @@ if documents:
     st.write(f'Обрано документів: **{len(documents)}**')
     st.caption(' · '.join(d['name'] for d in documents))
 
-    st.markdown('**Тип кожного документа для перевірки ТЗ**')
+    
+    st.markdown('**Автоматично визначені типи матеріалів**')
 
     component_options = {
         'Не визначено': None,
@@ -693,26 +694,82 @@ if documents:
         'Посібник учителя': 'teacher_guide',
     }
 
+    component_labels = {
+        value: label
+        for label, value in component_options.items()
+    }
+
+    def detect_component(filename):
+        name = filename.replace('\\', '/').rsplit('/', 1)[-1].lower()
+        name = name.replace('_', ' ').replace('-', ' ')
+        name = ' '.join(name.split())
+
+        if any(word in name for word in (
+            'робочий аркуш',
+            'робочого аркуша',
+            'робочий зошит',
+            'worksheet',
+        )):
+            return 'worksheet'
+
+        if any(word in name for word in (
+            'посібник вчителя',
+            'посібник учителя',
+            'методичний посібник',
+            'teacher guide',
+        )):
+            return 'teacher_guide'
+
+        if any(word in name for word in (
+            'презентація',
+            'презентац',
+            'presentation',
+            'слайди',
+        )):
+            return 'presentation'
+
+        if name.endswith('.pptx'):
+            return 'presentation'
+
+        return None
+
     for document in documents:
         filename = document['name']
+        detected_type = detect_component(filename)
 
-        # Для PPTX за замовчуванням пропонуємо презентацію.
-        # Для PDF і DOCX тип визначає користувач.
-        default_index = (
-            2 if filename.lower().endswith('.pptx') else 0
-        )
-
-        selected_type = st.selectbox(
-            f'Тип матеріалу: {filename}',
-            options=list(component_options.keys()),
-            index=default_index,
-            key='component_' + hashlib.md5(
-                document['key'].encode('utf-8')
-            ).hexdigest(),
-        )
-
-        document['component'] = component_options[selected_type]
+        document['component'] = detected_type
         document['lesson_title'] = lesson_title.strip()
+
+        label = component_labels.get(
+            detected_type, 'Не визначено'
+        )
+
+        if detected_type is None:
+            st.warning(
+                f'{filename} — тип не вдалося визначити автоматично.'
+            )
+        else:
+            st.caption(f'{filename} — {label}')
+
+    # Ручне виправлення потрібне лише у виняткових випадках.
+    with st.expander('Виправити тип матеріалу, якщо визначено неправильно'):
+        for document in documents:
+            filename = document['name']
+            current_type = document['component']
+            current_label = component_labels.get(
+                current_type, 'Не визначено'
+            )
+
+            selected_type = st.selectbox(
+                f'Тип матеріалу: {filename}',
+                options=list(component_options.keys()),
+                index=list(component_options.keys()).index(current_label),
+                key='component_override_' + hashlib.md5(
+                    document['key'].encode('utf-8')
+                ).hexdigest(),
+            )
+
+            document['component'] = component_options[selected_type]
 
 st.caption(
     'За один пакет: до 8 документів по 15 МБ. '
