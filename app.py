@@ -1114,15 +1114,45 @@ if st.button('Розпочати / продовжити повну експер�
                         update_document(0.65 + 0.30 * (len(review['visual_results']) / max(total_visual, 1)),
                                         f'Зображення перевірено: {len(review["visual_results"])}/{total_visual}')
 
+                    
+                    # Завершеність аналізу отриманих візуальних об'єктів.
                     review['visual_complete'] = (
                         len(review['visual_results']) == len(visual_items)
-                        and not any('пропущено' in n.lower() or 'не підтримано' in n.lower()
-                                    or 'не візуалізовано' in n.lower() for n in notes)
                     )
+
+                    # Окремо фіксуємо обмеження повноти експертизи.
+                    review['visual_limitations'] = [
+                        str(note) for note in notes
+                        if any(
+                            marker in str(note).lower()
+                            for marker in (
+                                'пропущено',
+                                'не підтримано',
+                                'не візуалізовано',
+                            )
+                        )
+                    ]
+
                     if not visual_items:
                         review['visual_complete'] = False
-                    if not review['visual_complete'] and len(review['visual_results']) < len(visual_items):
-                        review['errors'].append('Візуальна експертиза не завершена; можна продовжити наступним запуском.')
+                        review['errors'].append(
+                            'Візуальні об’єкти для аналізу не отримано. '
+                            'Потрібна перевірка причин.'
+                        )
+
+                    elif not review['visual_complete']:
+                        review['errors'].append(
+                            'Візуальна експертиза отриманих об’єктів '
+                            'не завершена; можна продовжити.'
+                        )
+
+                    if review['visual_limitations']:
+                        log_event(
+                            'Є обмеження повноти візуальної експертизи: '
+                            + '; '.join(review['visual_limitations']),
+                            'warning',
+                        )
+
                     update_document(1.0, 'Формування підсумку для документа…')
                     log_event(f'Документ {doc_no}: текст {len(review["results"])}/{total_text}; '
                               f'зображення {len(review["visual_results"])}/{total_visual}.', 'success')
