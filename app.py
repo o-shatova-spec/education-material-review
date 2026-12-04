@@ -1066,9 +1066,91 @@ if documents:
                                file_name=doc['name'].rsplit('/', 1)[-1] + '.review.md',
                                mime='text/markdown', key='dl_' + hashlib.md5(key.encode()).hexdigest())
             combined.append(f'# Файл: {doc["name"]}\n\n{report}')
+    
     if combined:
-        st.download_button('Завантажити зведений звіт за всіма файлами',
-                           data='\n\n---\n\n'.join(combined).encode('utf-8'),
-                           file_name='batch_expert_review.md', mime='text/markdown')
+        # Наявний зведений звіт за всіма файлами.
+        st.download_button(
+            'Завантажити зведений звіт за всіма файлами',
+            data='\n\n---\n\n'.join(combined).encode('utf-8'),
+            file_name='batch_expert_review.md',
+            mime='text/markdown',
+        )
+
+        # Підготовка двох окремих звітів за уроком.
+        lesson_name = lesson_title.strip() or 'Урок без зазначеної назви'
+
+        expert_parts = [
+            '# Комплексна експертиза навчальних матеріалів',
+            f'**Урок:** {lesson_name}',
+            f'**Предмет:** {subject}',
+            f'**Клас:** {grade}',
+            '**Статус:** Попередня експертиза ШІ',
+        ]
+        expert_parts.extend(combined)
+
+        technical_parts = [
+            '# Перевірка відповідності технічному завданню',
+            f'**Урок:** {lesson_name}',
+            f'**Предмет:** {subject}',
+            f'**Клас:** {grade}',
+            '**Статус:** Часткова перевірка вимог ТЗ',
+        ]
+
+        for doc, key in zip(documents, active_keys):
+            review = st.session_state.batch_reviews.get(key)
+            if not review:
+                continue
+
+            technical_parts.append(f"## Файл: {doc['name']}")
+
+            component_labels = {
+                'worksheet': 'Робочий аркуш учнівства',
+                'presentation': 'Презентація',
+                'teacher_guide': 'Посібник учителя',
+            }
+
+            component = doc.get('component')
+            technical_parts.append(
+                f"**Тип матеріалу:** "
+                f"{component_labels.get(component, 'Не визначено')}"
+            )
+
+            tz_report = build_tz_report(review)
+
+            for section in tz_report['sections']:
+                technical_parts.append(
+                    f"### {section['heading']}"
+                )
+
+                for paragraph in section['paragraphs']:
+                    if isinstance(paragraph, dict):
+                        for label, value in paragraph.items():
+                            technical_parts.append(
+                                f"**{label}:** {value}"
+                            )
+                    else:
+                        technical_parts.append(str(paragraph))
+
+        # Кнопки формування двох звітів за уроком.
+        st.markdown('### Звіти за уроком')
+
+        st.download_button(
+            'Звіт № 1 — комплексна експертиза уроку',
+            data='\n\n'.join(expert_parts).encode('utf-8'),
+            file_name='lesson_expert_report.md',
+            mime='text/markdown',
+            key='download_lesson_expert',
+        )
+
+        st.download_button(
+            'Звіт № 2 — відповідність ТЗ',
+            data='\n\n'.join(technical_parts).encode('utf-8'),
+            file_name='lesson_tz_report.md',
+            mime='text/markdown',
+            key='download_lesson_tz',
+        )
+
 else:
     st.caption('Завантажте матеріали, щоб запустити експертизу.')
+
+    
