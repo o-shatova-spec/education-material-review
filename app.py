@@ -1,3 +1,6 @@
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+
 import csv
 import re
 from io import BytesIO, StringIO
@@ -46,6 +49,50 @@ with st.sidebar:
 
     if st.button("Вийти з Google"):
         st.logout()
+
+
+# Перевірка доступу до Google Drive
+with st.sidebar:
+    if st.button("Перевірити доступ до Google Drive"):
+        try:
+            access_token = st.user.tokens.get("access")
+
+            if not access_token:
+                st.error(
+                    "Google access token недоступний. "
+                    "Перевірте налаштування OAuth."
+                )
+            else:
+                credentials = Credentials(token=access_token)
+
+                drive = build(
+                    "drive",
+                    "v3",
+                    credentials=credentials,
+                    cache_discovery=False
+                )
+
+                root_folder_id = st.secrets["google_drive"]["root_folder_id"]
+
+                folder = drive.files().get(
+                    fileId=root_folder_id,
+                    fields="id,name,mimeType",
+                    supportsAllDrives=True
+                ).execute()
+
+                if folder.get("mimeType") == "application/vnd.google-apps.folder":
+                    st.success(
+                        "Google Drive підключено. "
+                        f"Папка: {folder['name']}"
+                    )
+                else:
+                    st.warning("Вказаний ID не належить папці.")
+
+        except Exception as exc:
+            st.error(
+                "Не вдалося підтвердити доступ до папки Google Drive. "
+                f"Тип помилки: {type(exc).__name__}"
+            )
 
 
 PRAVOPYS_URL = ('https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/'
