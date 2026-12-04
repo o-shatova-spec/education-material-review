@@ -15,6 +15,10 @@ from visual_review import collect_visual_items, review_visual_item, review_visua
 import time
 from zipfile import ZipFile, BadZipFile
 
+from agent import build_chunks, review_chunk
+from tz_checks import check_file_volume, check_presentation_pdf
+
+
 st.set_page_config(page_title='Аналіз навчальних посібників', page_icon='📚', layout='wide')
 
 PRAVOPYS_URL = ('https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/'
