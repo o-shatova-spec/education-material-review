@@ -981,6 +981,26 @@ if documents:
 
 
             st.subheader(doc['name'])
+            
+            # Підготовка даних другого звіту за ТЗ.
+            tz_report = build_tz_report(review)
+
+            with st.expander('Звіт № 2 — відповідність ТЗ (попередній перегляд)'):
+                st.caption(
+                    'Наразі реалізовано лише перевірку обсягу. '
+                    'Інші вимоги ТЗ ще не перевірено.'
+                )
+                st.markdown(f"**{tz_report['title']}**")
+
+                for section in tz_report['sections']:
+                    st.markdown(f"**{section['heading']}**")
+                    for paragraph in section['paragraphs']:
+                        if isinstance(paragraph, dict):
+                            for label, value in paragraph.items():
+                                st.write(f'{label}: {value}')
+                        else:
+                            st.write(paragraph)
+
             if review.get('errors'):
                 for error in dict.fromkeys(review['errors']):
                     st.warning(error)
