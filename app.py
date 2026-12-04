@@ -15,7 +15,6 @@ from visual_review import collect_visual_items, review_visual_item, review_visua
 import time
 from zipfile import ZipFile, BadZipFile
 
-from agent import build_chunks, review_chunk
 from tz_checks import check_file_volume, check_presentation_pdf
 
 
