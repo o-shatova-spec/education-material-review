@@ -13,6 +13,7 @@ from io import BytesIO
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 import pymupdf
 
@@ -20,6 +21,58 @@ from agent import API_URL, MODEL
 
 MAX_ITEMS = 80  # захист від необмеженої кількості запитів
 MAX_INLINE_BYTES = 3_000_000
+
+
+MAX_SOURCE_IMAGE_BYTES = 30_000_000
+
+
+def prepare_visual_image(data, mime_type):
+    """Стиснути велике зображення перед Gemini без зміни оригіналу."""
+
+    if len(data) <= MAX_INLINE_BYTES:
+        return data, mime_type
+
+    if len(data) > MAX_SOURCE_IMAGE_BYTES:
+        return None, None
+
+    try:
+        with Image.open(BytesIO(data)) as source:
+            if source.width * source.height > 40_000_000:
+                return None, None
+
+            image = ImageOps.exif_transpose(source)
+            image = image.convert("RGBA")
+
+            background = Image.new(
+                "RGB", image.size, (255, 255, 255)
+            )
+            background.paste(image, mask=image.getchannel("A"))
+
+            for max_side in (2400, 2000, 1600, 1200):
+                resized = background.copy()
+                resized.thumbnail(
+                    (max_side, max_side),
+                    Image.Resampling.LANCZOS
+                )
+
+                for quality in (85, 75, 65):
+                    output = BytesIO()
+                    resized.save(
+                        output,
+                        format="JPEG",
+                        quality=quality,
+                        optimize=True
+                    )
+
+                    optimized = output.getvalue()
+
+                    if len(optimized) <= MAX_INLINE_BYTES:
+                        return optimized, "image/jpeg"
+
+    except (UnidentifiedImageError, OSError, ValueError):
+        return None, None
+
+    return None, None
 
 
 def collect_visual_items(file):
@@ -63,10 +116,36 @@ def collect_visual_items(file):
                     if not mime:
                         notes.append(f'{path}: формат не підтримано автоматично ({ext}).')
                         continue
-                    if archive.getinfo(path).file_size > MAX_INLINE_BYTES:
-                        notes.append(f'{path}: розмір понад 3 МБ; пропущено.')
+                    
+                    if archive.getinfo(path).file_size > MAX_SOURCE_IMAGE_BYTES:
+                        notes.append(
+                            f'{path}: зображення перевищує 30 МБ; '
+                            'потрібна окрема перевірка.'
+                        )
                         continue
+
                     image = archive.read(path)
+                    original_size = len(image)
+
+                    image, optimized_mime = prepare_visual_image(
+                        image, mime
+                    )
+
+                    if image is None:
+                        notes.append(
+                            f'{path}: автоматична оптимізація '
+                            'не вдалася; зображення не перевірено.'
+                        )
+                        continue
+
+                    if original_size > MAX_INLINE_BYTES:
+                        notes.append(
+                            f'{path}: зображення оптимізовано '
+                            'для передавання до Gemini.'
+                        )
+
+                    mime = optimized_mime
+
                     items.append({'id': f'docx-{i}', 'location': f'Зображення DOCX № {i}: {path.rsplit("/", 1)[-1]}',
                                   'mime_type': mime, 'data': image,
                                   'context': ''})
@@ -298,17 +377,45 @@ def _pptx_visual_items(data, max_items):
                     if not mime:
                         notes.append(f'{location}: зображення {asset} у форматі {ext} не підтримано; для повної перевірки експортуйте презентацію у PDF.')
                         continue
+                   
                     info = archive.getinfo(asset)
-                    if info.file_size > MAX_INLINE_BYTES:
-                        notes.append(f'{location}: зображення більше 3 МБ, пропущено.')
+
+                    if info.file_size > MAX_SOURCE_IMAGE_BYTES:
+                        notes.append(
+                            f'{location}: зображення перевищує 30 МБ; '
+                            'потрібна окрема перевірка.'
+                        )
                         continue
+
+                    image = archive.read(asset)
+                    original_size = len(image)
+
+                    image, optimized_mime = prepare_visual_image(
+                        image, mime
+                    )
+
+                    if image is None:
+                        notes.append(
+                            f'{location}: автоматична оптимізація '
+                            'не вдалася; зображення не перевірено.'
+                        )
+                        continue
+
+                    if original_size > MAX_INLINE_BYTES:
+                        notes.append(
+                            f'{location}: зображення оптимізовано '
+                            'для передавання до Gemini.'
+                        )
+
+                    mime = optimized_mime
+
                     if len(items) >= max_items:
                         notes.append(f'PPTX: перевищено ліміт {max_items} зображень, решту пропущено.')
                         return items, notes
                     images_found = True
                     items.append({'id': f'pptx-{slide_no}-{len(items)+1}',
                                   'location': f'{location}, зображення {posixpath.basename(asset)}',
-                                  'mime_type': mime, 'data': archive.read(asset),
+                                  'mime_type': mime, 'data': image,
                                   'context': context})
                 # Слайди, зібрані зі стандартних фігур PowerPoint, не є
                 # растровими зображеннями; не заявляємо, що бачили їхню верстку.
