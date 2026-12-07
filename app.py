@@ -780,12 +780,67 @@ def render_report(review):
                         obj = finding.get('object', 'Об’єкт')
                         st.markdown(f'- **{obj}:** {issue}  **Рекомендація:** {advice}')
                         report.append(f'- **{obj}:** {issue}. **Рекомендація:** {advice}')
+                
                 for note in review.get('visual_notes', []):
                     st.warning(note)
                     report.append(f'**Обмеження:** {note}')
+
+            elif idx == 11:
+                # Підсумок формується за статусами 11 критеріїв.
+                # Оригінальний текст Gemini зберігаємо окремо.
+
+                status_counts = {
+                    name: criterion_statuses.count(name)
+                    for name in STATUS_MARKER
+                }
+
+                summary = [
+                    f"**Загальний статус:** {status}",
+                    "",
+                    "**Результати за 11 критеріями:**",
+                    f"- Виявлено проблем: {status_counts['Виявлено']}",
+                    f"- Потребують перевірки: "
+                    f"{status_counts['Потребує перевірки']}",
+                    f"- Не перевірено: "
+                    f"{status_counts['Не перевірено']}",
+                    f"- Зауважень не виявлено: "
+                    f"{status_counts['Не виявлено']}",
+                    "",
+                    "**Висновок:** Автоматизована експертиза "
+                    "не є остаточним експертним рішенням. "
+                    "Результати потребують перевірки фахівцем."
+                ]
+
+                summary_text = "\n".join(summary)
+
+                st.markdown(summary_text)
+                report.append(summary_text)
+
+                if entries:
+                    st.markdown(
+                        "**Первинний висновок Gemini "
+                        "(непідтверджений):**"
+                    )
+
+                    report.append(
+                        "**Первинний висновок Gemini "
+                        "(непідтверджений):**"
+                    )
+
+                    for location, content in entries:
+                        st.caption(location)
+                        st.markdown(content)
+                        report.append(
+                            f"**{location}**\n\n{content}"
+                        )
+
             elif not entries:
-                st.caption('У відповіді ШІ немає висновку за цим критерієм.')
+                st.caption(
+                    'У відповіді ШІ немає висновку '
+                    'за цим критерієм.'
+                )
                 report.append('Результат не сформовано.')
+
             else:
                 for location, content in entries:
                     st.caption(location)
