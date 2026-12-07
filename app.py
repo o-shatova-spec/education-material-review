@@ -728,10 +728,39 @@ def render_report(review):
         st.warning('Експертиза не повністю завершена. Показано наявні результати; '
                    'для продовження можна повторно натиснути загальну кнопку.')
 
+    
+    criterion_statuses = []
+
     for idx, title in enumerate(CRITERIA):
         entries = grouped[idx]
-        status = visual_status(review) if idx == 7 else text_status(entries)
+
+        if idx == 7:
+            status = visual_status(review)
+
+        elif idx == 11:
+            # Підсумкова оцінка враховує попередні 11 критеріїв.
+            if not review.get('text_complete') or not review.get('visual_complete'):
+                status = 'Потребує перевірки'
+            elif 'Виявлено' in criterion_statuses:
+                status = 'Виявлено'
+            elif any(
+                s in ('Не перевірено', 'Потребує перевірки')
+                for s in criterion_statuses
+            ):
+                status = 'Потребує перевірки'
+            else:
+                # Навіть за відсутності виявлених проблем
+                # потрібне підтвердження експерта.
+                status = 'Потребує перевірки'
+
+        else:
+            status = text_status(entries)
+
+        if idx != 11:
+            criterion_statuses.append(status)
+
         marker = STATUS_MARKER[status]
+
         report.append(f'## {title} — {status}')
         with st.expander(f'{marker} {title} — {status}'):
             if idx == 7:
