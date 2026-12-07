@@ -81,7 +81,11 @@ def _norms(api):
             range=f'{_quoted(NORM_TAB)}!B2:C7',
         ).execute().get('values', [])
     except Exception as exc:
-        raise RuntimeError('Не вдалося прочитати аркуш «Норми ТЗ». Перевірте його назву та доступ.') from exc
+        # Якщо аркуша норм немає, обсяги все одно записуємо, але не фарбуємо.
+        # Помилки автентифікації/доступу не приховуємо.
+        if getattr(getattr(exc, 'resp', None), 'status', None) == 400:
+            return {col: (None, None) for col in COLS}
+        raise RuntimeError('Не вдалося прочитати «Норми ТЗ»; перевірте права Google Sheets.') from exc
     padded = result + [[] for _ in range(max(0, 6 - len(result)))]
     return {
         COLS[i]: (_number(_field(padded[i], 0)), _number(_field(padded[i], 1)))
@@ -186,7 +190,7 @@ def write(access_token, volume_rows, subject, grade):
     # Підсвічування лише клітинок, які щойно заповнилися; норми з Google Таблиці.
     requests = []
     for cell, value, col, rowno in updates:
-        if col not in COLS:
+        if col not in 'EFGH':
             continue
         low, high = norms[col]
         if low is None and high is None:
