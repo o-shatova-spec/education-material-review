@@ -4,6 +4,7 @@
 Наявні значення не перезаписуються; ненадані формати не підміняються.
 """
 from collections import defaultdict
+import re
 from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials
 
@@ -39,7 +40,11 @@ def _field(row, i):
 
 
 def _label(subject, grade):
-    return f'{subject.strip()} — {int(grade)} клас'
+    name = subject.strip()
+    # Поле «Клас» окреме: не допускаємо назви «11 клас — 11 клас».
+    if re.search(rf'(?:[,—–-]\s*)?{int(grade)}\s*клас\s*$', name, re.IGNORECASE):
+        name = re.sub(rf'(?:[,—–-]\s*)?{int(grade)}\s*клас\s*$', '', name, flags=re.IGNORECASE).rstrip(' ,—–-')
+    return f'{name} — {int(grade)} клас'
 
 
 def prepare_rows(items, subject, grade):
@@ -55,6 +60,8 @@ def prepare_rows(items, subject, grade):
         if not isinstance(lesson, int) or lesson < 1:
             errors.append(f"{item.get('Назва файлу', '')}: номер уроку не встановлено")
             continue
+        # Урок існує, навіть якщо файл не підраховано: номер не губимо.
+        grouped.setdefault(lesson, {})
         if column not in COLS:
             errors.append(f"{item.get('Назва файлу', '')}: тип/формат матеріалу не розпізнано")
             continue
@@ -69,6 +76,11 @@ def prepare_rows(items, subject, grade):
             errors.append(f'Урок {lesson}, колонка {column}: різні значення у двох файлах')
             continue
         grouped[lesson][column] = count
+    if grouped:
+        # У межах фактично знайденого діапазону відсутні номери = відсутні уроки.
+        # Колонки C:H для них не заповнюємо нулями. Google Sheets підсвітить їх червоним.
+        for lesson in range(min(grouped), max(grouped) + 1):
+            grouped.setdefault(lesson, {})
     return dict(sorted(grouped.items())), errors
 
 
@@ -144,6 +156,8 @@ def _plan(api, grouped, subject, grade):
             if existing == '':
                 updates.append((f'{col}{rowno}', number, col, rowno))
         if not found:
+            # Навіть якщо values порожній (пропущена папка уроку), записуємо B.
+            # Порожні C:H залишаться порожніми для червоного правила.
             updates.append((f'B{rowno}', lesson, None, rowno))
             if label_to_write:
                 updates.append((f'A{rowno}', label_to_write, None, rowno))
