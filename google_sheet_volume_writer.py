@@ -190,7 +190,7 @@ def write(access_token, volume_rows, subject, grade):
     # Підсвічування лише клітинок, які щойно заповнилися; норми з Google Таблиці.
     requests = []
     for cell, value, col, rowno in updates:
-        if col not in 'EFGH':
+        if col not in ('E', 'F', 'G', 'H'):
             continue
         low, high = norms[col]
         if low is None and high is None:
