@@ -1261,7 +1261,9 @@ if st.button(
 
             offline_reports[doc["key"]] = {
                 "name": doc["name"],
-                "report": "\n\n".join(lines),
+                "report": "\n\n".join(
+                    str(line) for line in lines if str(line).strip()
+                ),
                 "count": len(findings),
             }
 
