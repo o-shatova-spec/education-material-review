@@ -8,7 +8,7 @@ from collections import defaultdict
 from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials
 
-SHEET_ID = '147ifczctH1P2f7sxP7VL2aZ36mh8PKL7-oePqnhVNCU'
+SHEET_ID = '147ifczctH1P2f7sxP7VL2aZ36mh8PKL7-oePqnhvNCU'
 DATA_TAB = 'Матеріали уроків'
 NORM_TAB = 'Норми ТЗ'
 COLS = 'CDEFGH'
