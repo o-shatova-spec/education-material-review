@@ -1027,6 +1027,77 @@ st.caption(
 )
 
 
+# Окремий кількісний облік без Gemini. Не змінює дані Google Sheets.
+st.header("3. Підрахунок сторінок і слайдів без ШІ")
+st.caption(
+    "Результати можна переглянути та експортувати в CSV. "
+    "Для DOCX без достовірного лічильника сторінок значення не вигадується."
+)
+
+COUNT_COLUMN_MAP = {
+    ("teacher_guide", ".docx"): "C",
+    ("teacher_guide", ".pdf"): "D",
+    ("presentation", ".pdf"): "E",
+    ("presentation", ".pptx"): "F",
+    ("worksheet", ".docx"): "G",
+    ("worksheet", ".pdf"): "H",
+}
+
+
+def lesson_number_from_filename(filename):
+    """Розпізнаємо лише явний номер на початку імені, не вгадуємо урок."""
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    match = re.match(r"(?i)^(?:урок[ _.-]*)?(\d{1,3})(?=[ _.-])", basename)
+    return int(match.group(1)) if match else None
+
+
+volume_rows = []
+for doc in documents:
+    filename = doc["name"]
+    suffix = "." + filename.rsplit(".", 1)[-1].lower()
+    component = doc.get("component")
+    target_col = COUNT_COLUMN_MAP.get((component, suffix))
+    try:
+        extent = count_extent(filename, doc["file"].getvalue())
+        count = extent.get("count")
+        # Невідомі значення та DOCX без точного підрахунку не підмінюємо оцінкою.
+        if count is not None:
+            count = int(count)
+        volume_rows.append({
+            "Предмет": subject.strip(),
+            "Клас": grade,
+            "Урок": lesson_number_from_filename(filename),
+            "Назва файлу": filename,
+            "Тип матеріалу": component or "Не визначено",
+            "Формат": suffix.lstrip(".").upper(),
+            "Обсяг": count,
+            "Одиниця": extent.get("unit", ""),
+            "Метод": extent.get("method", ""),
+            "Колонка Google Таблиці": target_col or "Потрібно визначити тип",
+        })
+    except Exception as exc:
+        st.warning(f"{filename}: не вдалося визначити обсяг: {exc}")
+
+if volume_rows:
+    st.dataframe(volume_rows, hide_index=True, use_container_width=True)
+    output = StringIO()
+    columns = list(volume_rows[0])
+    writer = csv.DictWriter(output, fieldnames=columns, delimiter=";")
+    writer.writeheader()
+    writer.writerows(volume_rows)
+    st.download_button(
+        "Завантажити облік обсягів (CSV) — без Gemini",
+        data=output.getvalue().encode("utf-8-sig"),
+        file_name="oblik_obsyagiv_bez_gemini.csv",
+        mime="text/csv",
+        key="download_offline_volume_csv",
+    )
+    st.info(
+        "Дані пораховано без Gemini. Автоматичний запис у Google Таблицю "
+        "підключимо окремо, після перевірки права доступу та однозначного "
+        "зіставлення предмета, класу й номера уроку."
+    )
+
 # Групування версій навчальних матеріалів.
 # Підтримується будь-яка кількість файлів, включно з одним.
 
