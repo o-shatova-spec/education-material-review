@@ -1083,7 +1083,7 @@ def preliminary_tz_status(component, count):
             return "Потребує уточнення", "3 сторінки: у п. 9.2 мінімально 3–4"
         return "Не нижче верхнього орієнтира", "4+ сторінки за п. 9.2; верхню межу не встановлено"
     if component == "teacher_guide":
-        return "Оцінювати за чверть", "П. 8.1: орієнтовно 130–150 стор. за чверть; для 35 год/рік не менше 100"
+        return "Лише підрахунок", f"{count} сторінок"
     return "Тип не визначено", "Оберіть тип матеріалу вручну"
 
 
@@ -1149,8 +1149,8 @@ if volume_rows:
             st.error(message)
         elif item["Контроль ТЗ"] in ("Потребує уточнення", "Не встановлено", "Тип не визначено"):
             st.warning(message)
-        elif item["Контроль ТЗ"] == "Оцінювати за чверть":
-            st.info(message)
+        elif item["Контроль ТЗ"] == "Лише підрахунок":
+            st.caption(message)
         else:
             st.success(message)
     output = StringIO()
@@ -1220,6 +1220,160 @@ if volume_rows:
                         'потрібна додаткова OAuth-авторизація: '
                         f'{type(exc).__name__}: {exc}'
                     )
+
+# Окремий великий пакет: ніяких викликів ШІ, кожен файл підраховується.
+st.subheader('Масовий облік: усі уроки з ZIP — без Gemini')
+st.caption(
+    'Створи ZIP із папками «Урок 1», «Урок 2» тощо. '
+    'Можна обробити до 120 PDF/DOCX/PPTX (до 15 МБ на файл). '
+    'Кожен урок займає один рядок тієї самої таблиці A:H.'
+)
+bulk_zip = st.file_uploader(
+    'ZIP з усіма папками уроків', type=['zip'], key='volume_full_batch_zip'
+)
+
+
+def _bulk_type(path):
+    name = path.replace('\\', '/').rsplit('/', 1)[-1].lower()
+    name = ' '.join(name.replace('_', ' ').replace('-', ' ').split())
+    if any(x in name for x in ('робочий зошит', 'робочий аркуш', 'worksheet')):
+        return 'worksheet'
+    if any(x in name for x in ('учительський посібник', 'посібник учителя',
+                              'посібник вчителя', 'teacher guide', 'методичний посібник')):
+        return 'teacher_guide'
+    if name.endswith('.pptx') or any(x in name for x in ('презентац', 'presentation')):
+        return 'presentation'
+    return None
+
+
+@st.cache_data(show_spinner=False, max_entries=120)
+def _bulk_count_cached(file_name, raw):
+    return count_extent(file_name, raw)
+
+
+def _bulk_archive(upload):
+    rows = []
+    issues = []
+    if upload.size > 110 * 1024 * 1024:
+        raise ValueError('ZIP перевищує ліміт 110 МБ для пакетного обліку.')
+    with ZipFile(BytesIO(upload.getvalue())) as archive:
+        members = [x for x in archive.infolist() if not x.is_dir()]
+        if len(members) > 400:
+            raise ValueError('У ZIP понад 400 об’єктів; поділіть архів на частини.')
+        selected = []
+        for entry in members:
+            name = entry.filename.replace('\\', '/')
+            pieces = name.split('/')
+            if any(p.startswith('._') or p in ('__MACOSX', '..', '.DS_Store') for p in pieces):
+                continue
+            if not name.lower().endswith(('.pdf', '.docx', '.pptx')):
+                continue
+            if entry.file_size > MAX_DOCUMENT_BYTES:
+                issues.append(f'{name}: понад 15 МБ, файл пропущено')
+                continue
+            if entry.file_size == 0:
+                issues.append(f'{name}: порожній файл')
+                continue
+            selected.append((entry, name))
+        if len(selected) > 120:
+            raise ValueError('У ZIP понад 120 навчальних файлів; поділіть на пакети.')
+        if sum(entry.file_size for entry, _ in selected) > 250 * 1024 * 1024:
+            raise ValueError('Розпакований обсяг більший за 250 МБ; поділіть ZIP на частини.')
+        for entry, name in selected:
+            # Відмовляємося від ZIP-bomb з аномальним коефіцієнтом стиснення.
+            if entry.file_size > 1000 * max(entry.compress_size, 1):
+                issues.append(f'{name}: підозріле стиснення, файл пропущено')
+                continue
+            lesson = lesson_number_from_filename(name)
+            component = _bulk_type(name)
+            ext = '.' + name.rsplit('.', 1)[-1].lower()
+            column = COUNT_COLUMN_MAP.get((component, ext))
+            if lesson is None:
+                issues.append(f'{name}: не знайдено номер уроку в папці чи назві')
+            if column is None:
+                issues.append(f'{name}: неможливо встановити вид матеріалу')
+            try:
+                extent = _bulk_count_cached(name, archive.read(entry))
+                raw_count = extent.get('count')
+                count = int(raw_count) if raw_count is not None else None
+                if count is None:
+                    issues.append(f'{name}: кількість сторінок/слайдів не встановлено — {extent.get("method", "")}')
+                rows.append({
+                    'Предмет': subject.strip(), 'Клас': grade, 'Урок': lesson,
+                    'Назва файлу': name,
+                    'Тип матеріалу': component or 'Не визначено',
+                    'Формат': ext[1:].upper(), 'Обсяг': count,
+                    'Одиниця': extent.get('unit', ''),
+                    'Метод': extent.get('method', ''),
+                    'Колонка Google Таблиці': column or 'Потрібно визначити тип',
+                })
+            except Exception as exc:
+                issues.append(f'{name}: не вдалося підрахувати: {exc}')
+    return rows, issues
+
+
+if bulk_zip is not None:
+    try:
+        with st.spinner('Підраховую всі навчальні файли без ШІ…'):
+            bulk_rows, bulk_issues = _bulk_archive(bulk_zip)
+        known = sum(x['Обсяг'] is not None for x in bulk_rows)
+        st.write(f'Опрацьовано файлів: **{len(bulk_rows)}**, підраховано: **{known}**')
+        st.dataframe(bulk_rows, hide_index=True, use_container_width=True)
+        for issue in bulk_issues:
+            st.warning(issue)
+        if bulk_rows:
+            # Групуємо відповідно до 6 колонок оригінального зразка.
+            from google_sheet_volume_writer import prepare_rows as _prepare_bulk_rows
+            grouped, group_issues = _prepare_bulk_rows(bulk_rows, subject, grade)
+            for issue in group_issues:
+                st.warning(issue)
+            matrix = []
+            for lesson, counts in grouped.items():
+                matrix.append({'Номер уроку': lesson, **{col: counts.get(col) for col in 'CDEFGH'}})
+            st.write('**Підсумок для таблиці за зразком — уроки, C:H**')
+            st.dataframe(matrix, hide_index=True, use_container_width=True)
+            output = StringIO()
+            csv_writer = csv.DictWriter(output, fieldnames=list(bulk_rows[0]), delimiter=';')
+            csv_writer.writeheader()
+            csv_writer.writerows(bulk_rows)
+            st.download_button('Завантажити повний облік CSV',
+                               output.getvalue().encode('utf-8-sig'),
+                               file_name='oblik_usih_urokiv.csv', mime='text/csv',
+                               key='download_full_volume_csv')
+            signature = hashlib.sha256(
+                (bulk_zip.getvalue() + subject.encode('utf-8') + str(grade).encode('utf-8'))
+            ).hexdigest()
+            if st.button('Перевірити запис у таблицю для всіх уроків',
+                         key='preview_bulk_sheet'):
+                try:
+                    result = preview_sheet_volume(
+                        st.user.tokens.get('access'), bulk_rows, subject, grade
+                    )
+                    st.session_state['bulk_sheet_proposal'] = (signature, result)
+                except Exception as exc:
+                    st.error(f'Не вдалося відкрити таблицю: {exc}')
+            proposal_entry = st.session_state.get('bulk_sheet_proposal')
+            if proposal_entry and proposal_entry[0] == signature:
+                plan = proposal_entry[1]
+                if plan.get('proposed'):
+                    st.dataframe(plan['proposed'], hide_index=True,
+                                 use_container_width=True)
+                for issue in plan.get('issues', []):
+                    st.warning(issue)
+                if plan.get('ready') and plan.get('proposed'):
+                    if st.button('Підтвердити запис усіх уроків',
+                                 type='primary', key='write_bulk_sheet'):
+                        try:
+                            result = write_sheet_volume(
+                                st.user.tokens.get('access'), bulk_rows, subject, grade
+                            )
+                            st.success(result['message'])
+                            st.session_state.pop('bulk_sheet_proposal', None)
+                        except Exception as exc:
+                            st.error(f'Запис у Google Таблицю не виконано: {exc}')
+    except (BadZipFile, RuntimeError, ValueError) as exc:
+        st.error(f'Не вдалося прочитати ZIP: {exc}')
+
 
 # Групування версій навчальних матеріалів.
 # Підтримується будь-яка кількість файлів, включно з одним.
