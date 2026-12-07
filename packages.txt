@@ -1,1 +1,3 @@
 libreoffice-writer
+fonts-liberation
+fonts-dejavu-core
