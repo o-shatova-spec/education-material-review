@@ -1013,7 +1013,148 @@ def load_review_progress(document_key):
     )
   
 
-st.header('3. Повна експертиза')
+# Базова автоматизована перевірка без Gemini API
+
+st.header("3. Базова перевірка без ШІ")
+st.caption(
+    "Перевірка обсягу, окремих мовних, логічних "
+    "та редакторських ознак. "
+    "Висновки є попередніми й потребують оцінки фахівця."
+)
+
+if "offline_review_reports" not in st.session_state:
+    st.session_state.offline_review_reports = {}
+
+if st.button(
+    "Провести базову перевірку без Gemini",
+    disabled=not documents,
+    key="offline_review_start"
+):
+    offline_reports = {}
+
+    for doc in documents:
+        try:
+            blocks, links = extract_document(doc["file"])
+            findings, total_chars = analyze(blocks, links)
+
+            volume = count_extent(
+                doc["name"],
+                doc["file"].getvalue()
+            )
+
+            component = doc.get("component")
+            volume_checks = []
+
+            if component:
+                volume_result = check_file_volume(
+                    doc["name"],
+                    doc["file"].getvalue(),
+                    component=component
+                )
+                volume_checks = volume_result.get("checks", [])
+
+            lines = [
+                "# Базова автоматизована перевірка",
+                f"**Документ:** {doc['name']}",
+                f"**Предмет:** {subject}",
+                f"**Клас:** {grade}",
+                f"**Обсяг тексту:** {total_chars} символів",
+                f"**Фактичний обсяг:** "
+                f"{volume.get('count', 'Не встановлено')} "
+                f"{volume.get('unit', '')}",
+                "",
+                "## Результати перевірки",
+                f"Кількість попередніх зауважень: {len(findings)}",
+                "",
+            ]
+
+            for number, finding in enumerate(findings, 1):
+                lines.extend([
+                    f"### Зауваження {number}",
+                    f"**Місце:** {finding.get('Місце', '')}",
+                    f"**Категорія:** {finding.get('Категорія', '')}",
+                    f"**Фрагмент:** {finding.get('Фрагмент', '')}",
+                    f"**Рекомендація:** "
+                    f"{finding.get('Рекомендація', '')}",
+                    f"**Підстава:** "
+                    f"{finding.get('Підстава / метод', '')}",
+                    "",
+                ])
+
+            if not findings:
+                lines.append(
+                    "За реалізованими евристичними правилами "
+                    "зауважень не виявлено."
+                )
+
+            if volume_checks:
+                lines.append("## Перевірка обсягу за ТЗ")
+
+                for check in volume_checks:
+                    lines.extend([
+                        f"**Пункт:** {check.get('clause', '')}",
+                        f"**Вимога:** {check.get('requirement', '')}",
+                        f"**Результат:** {check.get('status', '')}",
+                        f"**Пояснення:** "
+                        f"{check.get('explanation', '')}",
+                        "",
+                    ])
+
+            lines.extend([
+                "",
+                "## Обмеження",
+                "Перевірка виконана локальними правилами "
+                "без звернення до Gemini API.",
+                "Не проведено повної наукової, педагогічної, "
+                "нормативної або візуальної ШІ-експертизи.",
+                "Відсутність зауважень не підтверджує "
+                "відповідність усім вимогам.",
+            ])
+
+            offline_reports[doc["key"]] = {
+                "name": doc["name"],
+                "report": "\n\n".join(lines),
+                "count": len(findings),
+            }
+
+        except Exception as exc:
+            st.error(
+                f"{doc['name']}: базову перевірку "
+                f"не завершено: {type(exc).__name__}: {exc}"
+            )
+
+    st.session_state.offline_review_reports = offline_reports
+
+for doc in documents:
+    result = st.session_state.offline_review_reports.get(doc["key"])
+
+    if not result:
+        continue
+
+    with st.expander(
+        f"{result['name']} — "
+        f"{result['count']} попередніх зауважень",
+        expanded=True
+    ):
+        st.markdown(result["report"])
+
+        st.download_button(
+            "Завантажити результат базової перевірки",
+            data=result["report"].encode("utf-8"),
+            file_name=(
+                hashlib.sha256(
+                    doc["key"].encode("utf-8")
+                ).hexdigest()[:12]
+                + "_basic_review.md"
+            ),
+            mime="text/markdown",
+            key="offline_download_" + hashlib.sha256(
+                doc["key"].encode("utf-8")
+            ).hexdigest()
+        )
+
+
+st.header('4. Повна експертиза')
 if st.button('Розпочати / продовжити повну експертизу всіх документів',
              type='primary', disabled=not documents):
     api_key = st.secrets.get('GEMINI_API_KEY')
@@ -1451,7 +1592,7 @@ if st.button('Розпочати / продовжити повну експер�
                 st.warning('Частина роботи залишилася незавершеною. '
                            'Результати збережено; можна продовжити наступним запуском.')
 
-st.header('4. Зведені результати')
+st.header('5. Зведені результати')
 if documents:
     combined = []
     downloadable = {}
