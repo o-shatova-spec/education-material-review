@@ -1197,6 +1197,11 @@ if volume_rows:
     saved_proposal = st.session_state.get('volume_sheet_proposal')
     if saved_proposal and saved_proposal[0] == current_signature:
         proposal = saved_proposal[1]
+        if proposal.get('conflicts'):
+            st.error('Виявлено розбіжності між таблицею і новим підрахунком. '
+                     'Запис заблоковано до перевірки.')
+            st.dataframe(proposal['conflicts'], hide_index=True,
+                         use_container_width=True)
         if proposal['issues']:
             for issue in proposal['issues']:
                 st.warning(issue)
@@ -1361,6 +1366,12 @@ if bulk_zip is not None:
                 plan = proposal_entry[1]
                 if plan.get('proposed'):
                     st.dataframe(plan['proposed'], hide_index=True,
+                                 use_container_width=True)
+                if plan.get('conflicts'):
+                    st.error('Є розбіжності в уже записаних уроках. '
+                             'Порівняй старе та нове значення. '
+                             'Інші предмети не змінюються, а запис наразі заблоковано.')
+                    st.dataframe(plan['conflicts'], hide_index=True,
                                  use_container_width=True)
                 for issue in plan.get('issues', []):
                     st.warning(issue)
