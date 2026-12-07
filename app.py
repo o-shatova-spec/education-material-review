@@ -20,7 +20,14 @@ from visual_review import collect_visual_items, review_visual_item, review_visua
 import time
 from zipfile import ZipFile, BadZipFile
 
-from tz_checks import check_file_volume, check_presentation_pdf, count_extent
+from tz_checks import check_file_volume, check_presentation_pdf, count_extent as tz_count_extent
+from docx_page_counter import count_document_extent
+from google_sheet_volume_writer import preview as preview_sheet_volume, write as write_sheet_volume, SHEET_ID
+
+
+def count_extent(filename, content):
+    """Єдиний підрахунок PDF, PPTX і DOCX без Gemini."""
+    return count_document_extent(filename, content, tz_count_extent)
 
 st.set_page_config(page_title='Аналіз навчальних посібників', page_icon='📚', layout='wide')
 
@@ -963,7 +970,9 @@ if documents:
 
         if any(word in name for word in (
             'посібник вчителя',
+            'учительський посібник',
             'посібник учителя',
+            'учительський посібник',
             'методичний посібник',
             'teacher guide',
         )):
@@ -1031,7 +1040,8 @@ st.caption(
 st.header("3. Підрахунок сторінок і слайдів без ШІ")
 st.caption(
     "Результати можна переглянути та експортувати в CSV. "
-    "Для DOCX без достовірного лічильника сторінок значення не вигадується."
+    "DOCX рахуємо після локального перетворення в PDF через LibreOffice. "
+    "Серверна верстка може відрізнятися від Microsoft Word."
 )
 
 COUNT_COLUMN_MAP = {
@@ -1046,9 +1056,35 @@ COUNT_COLUMN_MAP = {
 
 def lesson_number_from_filename(filename):
     """Розпізнаємо лише явний номер на початку імені, не вгадуємо урок."""
-    basename = filename.replace("\\", "/").rsplit("/", 1)[-1]
-    match = re.match(r"(?i)^(?:урок[ _.-]*)?(\d{1,3})(?=[ _.-])", basename)
+    normalized = filename.replace("\\", "/")
+    # У режимі «Папка» номер зазвичай стоїть у назві батьківської папки.
+    parts = normalized.split("/")
+    first_part = parts[-2] if len(parts) > 1 else parts[-1]
+    match = re.match(r"(?i)^(?:урок[ _.-]*)?(\d{1,3})(?=[ _.-]|$)", first_part)
+    if not match:
+        match = re.match(r"(?i)^(?:урок[ _.-]*)?(\d{1,3})(?=[ _.-]|$)", parts[-1])
     return int(match.group(1)) if match else None
+
+
+def preliminary_tz_status(component, count):
+    """Індикатор за текстом Додатка 1; неоднозначні межі не приховуємо."""
+    if count is None:
+        return "Не встановлено", "Точний обсяг файлу не отримано"
+    if component == "presentation":
+        if count < 10:
+            return "Нижче нижнього порога", "Додаток 1, пп. 4.3, 9.2: мінімально 10–15 слайдів"
+        if count < 15:
+            return "Потребує уточнення", "10–14 слайдів: формулювання 10–15 неоднозначне"
+        return "Не нижче верхнього орієнтира", "15+ слайдів; верхню межу ТЗ не встановлює"
+    if component == "worksheet":
+        if count < 3:
+            return "Потребує уточнення", "Пп. 4.2 і 9.2 суперечать один одному: 1–2 проти 3–4 сторінок"
+        if count == 3:
+            return "Потребує уточнення", "3 сторінки: у п. 9.2 мінімально 3–4"
+        return "Не нижче верхнього орієнтира", "4+ сторінки за п. 9.2; верхню межу не встановлено"
+    if component == "teacher_guide":
+        return "Оцінювати за чверть", "П. 8.1: орієнтовно 130–150 стор. за чверть; для 35 год/рік не менше 100"
+    return "Тип не визначено", "Оберіть тип матеріалу вручну"
 
 
 volume_rows = []
@@ -1085,6 +1121,7 @@ for doc in documents:
         # Невідомі значення та DOCX без точного підрахунку не підмінюємо оцінкою.
         if count is not None:
             count = int(count)
+        tz_status, tz_note = preliminary_tz_status(component, count)
         volume_rows.append({
             "Предмет": subject.strip(),
             "Клас": grade,
@@ -1096,12 +1133,26 @@ for doc in documents:
             "Одиниця": extent.get("unit", ""),
             "Метод": extent.get("method", ""),
             "Колонка Google Таблиці": target_col or "Потрібно визначити тип",
+            "Контроль ТЗ": tz_status,
+            "Пояснення до ТЗ": tz_note,
+            "Примітка про підрахунок": extent.get("note", ""),
         })
     except Exception as exc:
         st.warning(f"{filename}: не вдалося визначити обсяг: {exc}")
 
 if volume_rows:
     st.dataframe(volume_rows, hide_index=True, use_container_width=True)
+    for item in volume_rows:
+        title = item["Назва файлу"].replace("\\", "/").rsplit("/", 1)[-1]
+        message = f"{title}: {item['Контроль ТЗ']} — {item['Пояснення до ТЗ']}"
+        if item["Контроль ТЗ"] == "Нижче нижнього порога":
+            st.error(message)
+        elif item["Контроль ТЗ"] in ("Потребує уточнення", "Не встановлено", "Тип не визначено"):
+            st.warning(message)
+        elif item["Контроль ТЗ"] == "Оцінювати за чверть":
+            st.info(message)
+        else:
+            st.success(message)
     output = StringIO()
     columns = list(volume_rows[0])
     writer = csv.DictWriter(output, fieldnames=columns, delimiter=";")
@@ -1114,11 +1165,61 @@ if volume_rows:
         mime="text/csv",
         key="download_offline_volume_csv",
     )
-    st.info(
-        "Дані пораховано без Gemini. Автоматичний запис у Google Таблицю "
-        "підключимо окремо, після перевірки права доступу та однозначного "
-        "зіставлення предмета, класу й номера уроку."
+    # Автоматично переносимо лише перевірені числові дані у структуру
+    # наданого зразка: A галузь/назва блоку; B урок; C:H обсяг.
+    st.subheader('Запис у Google Таблицю за зразком')
+    st.caption(
+        'Нові уроки додаються окремим блоком за предметом і класом. '
+        'Наявні числа та формули не перезаписуються. '
+        'Підсвічування ґрунтується тільки на аркуші «Норми ТЗ».'
     )
+    st.link_button(
+        'Відкрити таблицю обліку',
+        f'https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit'
+    )
+
+    current_signature = hashlib.sha256(json.dumps(
+        {'subject': subject, 'grade': grade, 'items': volume_rows},
+        ensure_ascii=False, sort_keys=True, default=str
+    ).encode('utf-8')).hexdigest()
+
+    if st.button('Перевірити, які клітинки заповняться', key='sheet_preview_counts'):
+        try:
+            token = st.user.tokens.get('access')
+            proposal = preview_sheet_volume(token, volume_rows, subject, grade)
+            st.session_state['volume_sheet_proposal'] = (
+                current_signature, proposal
+            )
+        except Exception as exc:
+            st.session_state.pop('volume_sheet_proposal', None)
+            st.error(f'Не вдалося перевірити Google Таблицю: {exc}')
+
+    saved_proposal = st.session_state.get('volume_sheet_proposal')
+    if saved_proposal and saved_proposal[0] == current_signature:
+        proposal = saved_proposal[1]
+        if proposal['issues']:
+            for issue in proposal['issues']:
+                st.warning(issue)
+        if proposal['proposed']:
+            st.dataframe(proposal['proposed'], hide_index=True,
+                         use_container_width=True)
+        else:
+            st.info('Немає нових значень для запису.')
+        if proposal['ready'] and proposal['proposed']:
+            if st.button('Підтвердити та записати ці значення',
+                         type='primary', key='sheet_confirm_counts'):
+                try:
+                    result = write_sheet_volume(
+                        st.user.tokens.get('access'), volume_rows, subject, grade
+                    )
+                    st.success(result['message'])
+                    st.session_state.pop('volume_sheet_proposal', None)
+                except Exception as exc:
+                    st.error(
+                        'Не вдалося записати дані. Можливо, для Google Sheets '
+                        'потрібна додаткова OAuth-авторизація: '
+                        f'{type(exc).__name__}: {exc}'
+                    )
 
 # Групування версій навчальних матеріалів.
 # Підтримується будь-яка кількість файлів, включно з одним.
@@ -1223,7 +1324,7 @@ def load_review_progress(document_key):
 
 # Базова автоматизована перевірка без Gemini API
 
-st.header("3. Базова перевірка без ШІ")
+st.header("4. Базова перевірка без ШІ")
 st.caption(
     "Перевірка обсягу, окремих мовних, логічних "
     "та редакторських ознак. "
@@ -1397,7 +1498,7 @@ for doc in documents:
         )
 
 
-st.header('4. Повна експертиза')
+st.header('5. Повна експертиза')
 if st.button('Розпочати / продовжити повну експертизу всіх документів',
              type='primary', disabled=not documents):
     api_key = st.secrets.get('GEMINI_API_KEY')
@@ -1835,7 +1936,7 @@ if st.button('Розпочати / продовжити повну експер�
                 st.warning('Частина роботи залишилася незавершеною. '
                            'Результати збережено; можна продовжити наступним запуском.')
 
-st.header('5. Зведені результати')
+st.header('6. Зведені результати')
 if documents:
     combined = []
     downloadable = {}
