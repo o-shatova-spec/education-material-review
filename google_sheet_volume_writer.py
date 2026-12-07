@@ -1,8 +1,7 @@
-"""Безпечний запис кількості сторінок/слайдів у таблицю A:H без Gemini.
+"""Запис результатів підрахунку в A:H без Gemini.
 
-Шаблон: «Матеріали уроків»: A галузь/назва блоку, B урок, C:H кількісні значення.
-Норми: «Норми ТЗ»: рядки 2:7 відповідають колонкам C:H, B мінімум, C максимум.
-Інші аркуші/колонки/формули не змінюються.
+Колір визначають уже налаштовані правила умовного форматування Google Sheets.
+Наявні значення не перезаписуються; ненадані формати не підміняються.
 """
 from collections import defaultdict
 from googleapiclient.discovery import build
@@ -10,7 +9,6 @@ from google.oauth2.credentials import Credentials
 
 SHEET_ID = '147ifczctH1P2f7sxP7VL2aZ36mh8PKL7-oePqnhvNCU'
 DATA_TAB = 'Матеріали уроків'
-NORM_TAB = 'Норми ТЗ'
 COLS = 'CDEFGH'
 
 
@@ -31,7 +29,7 @@ def _number(value):
         if value == '':
             return None
         n = float(value)
-        return n if n.is_integer() else n
+        return n
     except (TypeError, ValueError):
         return None
 
@@ -74,23 +72,18 @@ def prepare_rows(items, subject, grade):
     return dict(sorted(grouped.items())), errors
 
 
-def _norms(api):
-    try:
-        result = api.spreadsheets().values().get(
-            spreadsheetId=SHEET_ID,
-            range=f'{_quoted(NORM_TAB)}!B2:C7',
-        ).execute().get('values', [])
-    except Exception as exc:
-        # Якщо аркуша норм немає, обсяги все одно записуємо, але не фарбуємо.
-        # Помилки автентифікації/доступу не приховуємо.
-        if getattr(getattr(exc, 'resp', None), 'status', None) == 400:
-            return {col: (None, None) for col in COLS}
-        raise RuntimeError('Не вдалося прочитати «Норми ТЗ»; перевірте права Google Sheets.') from exc
-    padded = result + [[] for _ in range(max(0, 6 - len(result)))]
-    return {
-        COLS[i]: (_number(_field(padded[i], 0)), _number(_field(padded[i], 1)))
-        for i in range(6)
-    }
+def _matches_group(marker, label, subject, grade):
+    """Розпізнавання назви блоку, зокрема одного раніше збереженого скорочення."""
+    normalized = ' '.join(marker.casefold().split())
+    if normalized == ' '.join(label.casefold().split()):
+        return True
+    # Старий запис саме цього курсу, який уже є у A3 (попередня версія застосунку).
+    return (normalized == 'укр мова — 11 клас'
+            and int(grade) == 11
+            and subject.strip().casefold() in (
+                'українська мова та література (інтегрований)',
+                'українська мова та література (інтегрований курс)',
+            ))
 
 
 def _plan(api, grouped, subject, grade):
@@ -116,7 +109,7 @@ def _plan(api, grouped, subject, grade):
         marker = str(_field(row, 0)).strip()
         if marker:
             current = marker
-        if current and current.casefold() == label.casefold():
+        if current and _matches_group(current, label, subject, grade):
             lesson = _number(_field(row, 1))
             if lesson is not None and lesson.is_integer():
                 groups.append((rowno, int(lesson), row))
@@ -134,6 +127,10 @@ def _plan(api, grouped, subject, grade):
         if found:
             rowno, old = found[0]
             label_to_write = None
+            # Уточнюємо лише встановлене старе скорочення, не змінюючи значень.
+            if str(_field(old, 0)).strip().casefold() == 'укр мова — 11 клас' \
+                    and _matches_group(str(_field(old, 0)), label, subject, grade):
+                updates.append((f'A{rowno}', label, None, rowno))
         else:
             rowno, old = next_row, []
             next_row += 1
@@ -179,36 +176,18 @@ def write(access_token, volume_rows, subject, grade):
         raise ValueError('Запис зупинено: ' + '; '.join(issues))
     if not updates:
         return {'written': 0, 'message': 'Усі значення вже є в таблиці; змін не потрібно.'}
-    norms = _norms(api)
-    # Записуємо тільки заплановані порожні клітинки; C:H не переписуємо формулами.
+    # Умовне форматування вже створено в Google Таблиці на C3:H1000.
+    # Тут пишемо лише числа/назви; прямі кольори не перекривають правил.
     data = [{'range': f'{_quoted(DATA_TAB)}!{cell}', 'values': [[value]]}
             for cell, value, _, _ in updates]
     api.spreadsheets().values().batchUpdate(
         spreadsheetId=SHEET_ID,
         body={'valueInputOption': 'RAW', 'data': data},
     ).execute()
-    # Підсвічування лише клітинок, які щойно заповнилися; норми з Google Таблиці.
     requests = []
-    for cell, value, col, rowno in updates:
-        if col not in ('E', 'F', 'G', 'H'):
-            continue
-        low, high = norms[col]
-        if low is None and high is None:
-            continue
-        if low is not None and value < low or high is not None and value > high:
-            color = {'red': 1.0, 'green': 0.78, 'blue': 0.78}
-        else:
-            color = {'red': 0.84, 'green': 0.96, 'blue': 0.87}
-        requests.append({'repeatCell': {
-            'range': {'sheetId': sheet_id, 'startRowIndex': rowno - 1,
-                      'endRowIndex': rowno, 'startColumnIndex': ord(col)-65,
-                      'endColumnIndex': ord(col)-64},
-            'cell': {'userEnteredFormat': {'backgroundColor': color}},
-            'fields': 'userEnteredFormat.backgroundColor',
-        }})
     # Відокремлюємо новий курс так само, як у зразку: верхня лінія блоку.
     for cell, value, col, rowno in updates:
-        if col is None and cell.startswith('A') and isinstance(value, str):
+        if col is None and cell.startswith('A') and isinstance(value, str) and rowno != 3:
             requests.append({'updateBorders': {
                 'range': {'sheetId': sheet_id, 'startRowIndex': rowno - 1,
                           'endRowIndex': rowno, 'startColumnIndex': 0,
@@ -232,4 +211,4 @@ def write(access_token, volume_rows, subject, grade):
             return {'written': len(updates), 'message':
                     'Числа записані, але оформлення кольорів/меж не виконано: '
                     f'{type(exc).__name__}: {exc}'}
-    return {'written': len(updates), 'message': 'Записано за структурою A:H. Інші уроки не змінено.'}
+    return {'written': len(updates), 'message': 'Значення записано до A:H. Кольори визначають правила Google Таблиці.'}
