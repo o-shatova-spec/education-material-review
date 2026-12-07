@@ -1084,15 +1084,48 @@ if st.button(
                 )
                 volume_checks = volume_result.get("checks", [])
 
+            
+            extent_count = volume.get("count")
+            extent_format = volume.get("format")
+
+            if extent_count is None:
+                extent_text = "Не встановлено"
+            else:
+                number = int(extent_count)
+                last_two = number % 100
+                last_one = number % 10
+
+                if extent_format == "PDF":
+                    forms = ("сторінка", "сторінки", "сторінок")
+                elif extent_format == "PPTX":
+                    forms = ("слайд", "слайди", "слайдів")
+                else:
+                    forms = None
+
+                if forms:
+                    if 11 <= last_two <= 14:
+                        unit = forms[2]
+                    elif last_one == 1:
+                        unit = forms[0]
+                    elif 2 <= last_one <= 4:
+                        unit = forms[1]
+                    else:
+                        unit = forms[2]
+
+                    extent_text = f"{extent_count} {unit}"
+                else:
+                    extent_text = (
+                        f"{extent_count} "
+                        f"{volume.get('unit', '')}"
+                    ).strip()
+
             lines = [
                 "# Базова автоматизована перевірка",
                 f"**Документ:** {doc['name']}",
                 f"**Предмет:** {subject}",
                 f"**Клас:** {grade}",
                 f"**Обсяг тексту:** {total_chars} символів",
-                f"**Фактичний обсяг:** "
-                f"{volume.get('count', 'Не встановлено')} "
-                f"{volume.get('unit', '')}",
+                f"**Фактичний обсяг:** {extent_text}",
                 "",
                 "## Результати перевірки",
                 f"Кількість попередніх зауважень: {len(findings)}",
