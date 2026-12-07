@@ -1057,6 +1057,28 @@ for doc in documents:
     suffix = "." + filename.rsplit(".", 1)[-1].lower()
     component = doc.get("component")
     target_col = COUNT_COLUMN_MAP.get((component, suffix))
+
+    # Для кожного файлу окремий редагований номер уроку.
+    # Нуль означає, що номер ще не встановлено.
+    detected_lesson = lesson_number_from_filename(filename)
+    lesson_input_key = (
+        "volume_lesson_" + hashlib.sha256(
+            doc["key"].encode("utf-8")
+        ).hexdigest()[:20]
+    )
+    selected_lesson = st.number_input(
+        f"Номер уроку — {filename}",
+        min_value=0,
+        max_value=999,
+        value=detected_lesson or 0,
+        step=1,
+        key=lesson_input_key,
+        help="Якщо номер не розпізнано, введіть його вручну. "
+             "0 означає, що номер невідомий.",
+    )
+    lesson_no = int(selected_lesson) if selected_lesson else None
+    doc["lesson_number"] = lesson_no
+
     try:
         extent = count_extent(filename, doc["file"].getvalue())
         count = extent.get("count")
@@ -1066,7 +1088,7 @@ for doc in documents:
         volume_rows.append({
             "Предмет": subject.strip(),
             "Клас": grade,
-            "Урок": lesson_number_from_filename(filename),
+            "Урок": lesson_no,
             "Назва файлу": filename,
             "Тип матеріалу": component or "Не визначено",
             "Формат": suffix.lstrip(".").upper(),
