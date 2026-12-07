@@ -1328,6 +1328,10 @@ if bulk_zip is not None:
             for issue in group_issues:
                 st.warning(issue)
             matrix = []
+            found_lessons = {int(x['Урок']) for x in bulk_rows if isinstance(x.get('Урок'), int) and x['Урок'] > 0}
+            missing_lessons = [lesson for lesson in grouped if lesson not in found_lessons]
+            if missing_lessons:
+                st.warning('Відсутні папки уроків у межах наданого пакета: ' + ', '.join(map(str, missing_lessons)) + '. Для них запишемо тільки номер уроку, без вигаданих обсягів.')
             for lesson, counts in grouped.items():
                 matrix.append({'Номер уроку': lesson, **{col: counts.get(col) for col in 'CDEFGH'}})
             st.write('**Підсумок для таблиці за зразком — уроки, C:H**')
