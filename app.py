@@ -363,19 +363,50 @@ def analyze(blocks, links):
                             text[a:b].replace('\n', ' '),
                             f'Перевірити, чи точніше за контекстом: «{alternative}». Не замінювати усталені наукові терміни автоматично.')
 
-        for m in re.finditer(r'[ \t]{2,}', text):
-            add_finding(findings, location, 'Оформлення',
-                        text[max(0, m.start()-25):m.end()+25].replace('\n', ' '),
-                        'Перевірити надлишкові пробіли.')
-        for m in URL_RE.finditer(text):
-            analyze_source(m.group(), location, findings, seen_urls)
+       
+        # У PDF пробіли можуть виникати під час вилучення тексту.
+        # Тому не вважаємо їх самостійним доказом помилки.
+        if not location.startswith("Сторінка PDF"):
+            for m in re.finditer(r'[ \t]{2,}', text):
+                fragment = text[
+                    max(0, m.start() - 25):m.end() + 25
+                ].replace('\n', ' ')
 
-        # Лише індикатор складності; не офіційна вікова норма.
-        for sentence in re.split(r'(?<=[.!?])\s+', text.replace('\n', ' ')):
-            if len(WORD_RE.findall(sentence)) > 35:
-                add_finding(findings, location, 'Вікова доступність: довге речення',
-                            sentence[:280], 'Перевірити зрозумілість для обраного класу; за потреби спростити.',
-                            'Евристика: понад 35 слів; не нормативний поріг')
+                add_finding(
+                    findings,
+                    location,
+                    'Оформлення: перевірити пробіли',
+                    fragment,
+                    'Перевірити пробіли в оригінальному документі.',
+                    'Евристика форматування'
+                )
+
+        # Попередня оцінка складності тексту.
+        # Лінії для відповідей пропускаємо.
+        for line in text.splitlines():
+            line = line.strip()
+
+            if not line:
+                continue
+
+            if re.search(r'_{5,}', line):
+                continue
+
+            for sentence in re.split(r'(?<=[.!?])\s+', line):
+                word_count = len(WORD_RE.findall(sentence))
+
+                if word_count > 35:
+                    add_finding(
+                        findings,
+                        location,
+                        'Вікова доступність: складне речення',
+                        sentence[:280],
+                        'Перевірити зрозумілість тексту '
+                        'для відповідного класу.',
+                        'Евристика: понад 35 слів; '
+                        'не нормативний поріг'
+                    )
+
 
     for location, url in links:
         analyze_source(url, location, findings, seen_urls)
