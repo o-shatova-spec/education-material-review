@@ -84,15 +84,22 @@ def prepare_rows(items, subject, grade):
     return dict(sorted(grouped.items())), errors
 
 
+def _normalize_name(value):
+    """Нормалізація пробілів/тире для порівняння, не для відображення."""
+    value = str(value or '').casefold().replace('–', '—').replace('-', '—')
+    return ' '.join(value.split())
+
+
 def _matches_group(marker, label, subject, grade):
-    """Розпізнавання назви блоку, зокрема одного раніше збереженого скорочення."""
-    normalized = ' '.join(marker.casefold().split())
-    if normalized == ' '.join(label.casefold().split()):
+    """Не змішуємо однакові номери уроків різних предметів або класів."""
+    normalized = _normalize_name(marker)
+    if normalized == _normalize_name(label):
         return True
-    # Старий запис саме цього курсу, який уже є у A3 (попередня версія застосунку).
+    # Єдина явно відома історична скорочена назва. Ніякої нечіткої
+    # автоматичної відповідності «математика» / «алгебра» тощо.
     return (normalized == 'укр мова — 11 клас'
             and int(grade) == 11
-            and subject.strip().casefold() in (
+            and _normalize_name(subject) in (
                 'українська мова та література (інтегрований)',
                 'українська мова та література (інтегрований курс)',
             ))
@@ -107,74 +114,81 @@ def _plan(api, grouped, subject, grade):
                if s.get('properties', {}).get('title') == DATA_TAB]
     if len(matches) != 1:
         raise RuntimeError('Не знайдено єдиний аркуш «Матеріали уроків».')
-    sheet_id = matches[0]['sheetId']
     rows = api.spreadsheets().values().get(
         spreadsheetId=SHEET_ID, range=f'{_quoted(DATA_TAB)}!A1:H3000'
     ).execute().get('values', [])
     if len(rows) < 2 or str(_field(rows[0], 0)).strip() != 'Освітня галузь' or \
             str(_field(rows[0], 1)).strip() != 'Номер уроку':
-        raise RuntimeError('Заголовки аркуша відрізняються від наданого шаблону. Запис зупинено.')
+        raise RuntimeError('Заголовки аркуша відрізняються від шаблону. Запис зупинено.')
+
     label = _label(subject, grade)
-    groups = []
-    current = None
+    # A може містити назву лише на першому рядку блоку;
+    # наступні рядки успадковують ПОТОЧНУ назву до початку нового блоку.
+    current_marker = ''
+    targets = defaultdict(list)
     for rowno, row in enumerate(rows[2:], 3):
         marker = str(_field(row, 0)).strip()
         if marker:
-            current = marker
-        if current and _matches_group(current, label, subject, grade):
-            lesson = _number(_field(row, 1))
-            if lesson is not None and lesson.is_integer():
-                groups.append((rowno, int(lesson), row))
-    targets = defaultdict(list)
-    for rowno, lesson, row in groups:
-        targets[lesson].append((rowno, row))
-    next_row = max(len(rows) + 1, 3)
-    new_section = True
-    updates, issues = [], []
-    for lesson, values in grouped.items():
-        found = targets.get(lesson, [])
-        if len(found) > 1:
-            issues.append(f'Урок {lesson}: знайдено кілька рядків у блоці {label}')
+            current_marker = marker
+        if not current_marker or not _matches_group(current_marker, label, subject, grade):
             continue
-        if found:
-            rowno, old = found[0]
-            label_to_write = None
-            # Уточнюємо лише встановлене старе скорочення, не змінюючи значень.
-            if str(_field(old, 0)).strip().casefold() == 'укр мова — 11 клас' \
-                    and _matches_group(str(_field(old, 0)), label, subject, grade):
-                updates.append((f'A{rowno}', label, None, rowno))
+        lesson = _number(_field(row, 1))
+        if lesson is not None and lesson.is_integer() and lesson >= 1:
+            targets[int(lesson)].append((rowno, row))
+
+    # Ніколи не перевикористовуємо рядки іншого курсу.
+    next_row = max(len(rows) + 1, 3)
+    first_new_row = True
+    changes, issues, conflicts = [], [], []
+    for lesson, counts in sorted(grouped.items()):
+        matches = targets.get(lesson, [])
+        if len(matches) > 1:
+            addresses = ', '.join(str(rowno) for rowno, _ in matches)
+            issues.append(f'Урок {lesson} ({label}): повтори в рядках {addresses}. '
+                          'Потрібна ручна перевірка перед записом.')
+            continue
+        if matches:
+            rowno, old = matches[0]
+            # Відомий короткий заголовок можна уточнити без втручання в числа.
+            if _normalize_name(_field(old, 0)) == 'укр мова — 11 клас':
+                changes.append((f'A{rowno}', label))
         else:
             rowno, old = next_row, []
             next_row += 1
-            label_to_write = label if new_section else ''
-            new_section = False
-        for col, number in values.items():
-            existing = _field(old, ord(col) - 65)
-            if existing != '' and _number(existing) != number:
-                issues.append(f'Урок {lesson}: {col}{rowno} уже містить інше значення ({existing}); не перезаписано')
-                continue
-            if existing == '':
-                updates.append((f'{col}{rowno}', number, col, rowno))
-        if not found:
-            # Навіть якщо values порожній (пропущена папка уроку), записуємо B.
-            # Порожні C:H залишаться порожніми для червоного правила.
-            updates.append((f'B{rowno}', lesson, None, rowno))
-            if label_to_write:
-                updates.append((f'A{rowno}', label_to_write, None, rowno))
-    return sheet_id, updates, issues
+            changes.append((f'B{rowno}', lesson))
+            if first_new_row:
+                changes.append((f'A{rowno}', label))
+                first_new_row = False
 
+        for col, new_value in sorted(counts.items()):
+            address = f'{col}{rowno}'
+            old_value = _field(old, ord(col) - 65)
+            if old_value == '':
+                changes.append((address, new_value))
+            elif _number(old_value) != new_value:
+                conflicts.append({
+                    'Предмет і клас': label,
+                    'Урок': lesson,
+                    'Клітинка': address,
+                    'У таблиці': old_value,
+                    'Новий підрахунок': new_value,
+                    'Рішення': 'Не перезаписано; перевірити файл',
+                })
+    return changes, issues, conflicts
 
 def preview(access_token, volume_rows, subject, grade):
     grouped, errors = prepare_rows(volume_rows, subject, grade)
     if not grouped:
-        return {'proposed': [], 'issues': errors or ['Немає значень для запису.'], 'ready': False}
+        return {'proposed': [], 'issues': errors or ['Немає уроків для запису.'],
+                'conflicts': [], 'ready': False}
     api = _service(access_token)
-    sheet_id, changes, issues = _plan(api, grouped, subject, grade)
-    # Немає жодної модифікації на цьому етапі.
+    changes, issues, conflicts = _plan(api, grouped, subject, grade)
     return {
-        'proposed': [{'Клітинка': a, 'Нове значення': b} for a, b, _, _ in changes],
+        'proposed': [{'Клітинка': address, 'Нове значення': value}
+                     for address, value in changes],
         'issues': errors + issues,
-        'ready': not(errors or issues),
+        'conflicts': conflicts,
+        'ready': not (errors or issues or conflicts),
     }
 
 
@@ -183,46 +197,26 @@ def write(access_token, volume_rows, subject, grade):
     if errors:
         raise ValueError('; '.join(errors))
     if not grouped:
-        raise ValueError('Немає визначених обсягів для запису.')
+        raise ValueError('Немає уроків для запису.')
     api = _service(access_token)
-    sheet_id, updates, issues = _plan(api, grouped, subject, grade)
-    if issues:
-        raise ValueError('Запис зупинено: ' + '; '.join(issues))
-    if not updates:
+    # Повторне читання перед фактичним записом захищає від застарілого preview.
+    changes, issues, conflicts = _plan(api, grouped, subject, grade)
+    if issues or conflicts:
+        details = issues + [
+            f"Урок {c['Урок']}, {c['Клітинка']}: було {c['У таблиці']}, "
+            f"новий підрахунок {c['Новий підрахунок']}"
+            for c in conflicts
+        ]
+        raise ValueError('Запис зупинено; є розбіжності: ' + '; '.join(details))
+    if not changes:
         return {'written': 0, 'message': 'Усі значення вже є в таблиці; змін не потрібно.'}
-    # Умовне форматування вже створено в Google Таблиці на C3:H1000.
-    # Тут пишемо лише числа/назви; прямі кольори не перекривають правил.
-    data = [{'range': f'{_quoted(DATA_TAB)}!{cell}', 'values': [[value]]}
-            for cell, value, _, _ in updates]
+    data = [{'range': f'{_quoted(DATA_TAB)}!{address}', 'values': [[value]]}
+            for address, value in changes]
     api.spreadsheets().values().batchUpdate(
         spreadsheetId=SHEET_ID,
         body={'valueInputOption': 'RAW', 'data': data},
     ).execute()
-    requests = []
-    # Відокремлюємо новий курс так само, як у зразку: верхня лінія блоку.
-    for cell, value, col, rowno in updates:
-        if col is None and cell.startswith('A') and isinstance(value, str) and rowno != 3:
-            requests.append({'updateBorders': {
-                'range': {'sheetId': sheet_id, 'startRowIndex': rowno - 1,
-                          'endRowIndex': rowno, 'startColumnIndex': 0,
-                          'endColumnIndex': 8},
-                'top': {'style': 'SOLID_MEDIUM',
-                        'color': {'red': 0.11, 'green': 0.23, 'blue': 0.40}},
-            }})
-            requests.append({'repeatCell': {
-                'range': {'sheetId': sheet_id, 'startRowIndex': rowno - 1,
-                          'endRowIndex': rowno, 'startColumnIndex': 0,
-                          'endColumnIndex': 1},
-                'cell': {'userEnteredFormat': {'textFormat': {'bold': True}}},
-                'fields': 'userEnteredFormat.textFormat.bold',
-            }})
-    if requests:
-        try:
-            api.spreadsheets().batchUpdate(
-                spreadsheetId=SHEET_ID, body={'requests': requests}
-            ).execute()
-        except Exception as exc:
-            return {'written': len(updates), 'message':
-                    'Числа записані, але оформлення кольорів/меж не виконано: '
-                    f'{type(exc).__name__}: {exc}'}
-    return {'written': len(updates), 'message': 'Значення записано до A:H. Кольори визначають правила Google Таблиці.'}
+    # НЕ додаємо межі / заливку: оформлення контролює Google Sheets.
+    return {'written': len(changes),
+            'message': f'Записано {len(changes)} клітинок у A:H. '
+                       'Наявні значення не перезаписані.'}
