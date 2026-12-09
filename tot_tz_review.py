@@ -473,20 +473,24 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
 
 
 def _external_json_fallback(parts, expected):
-    """Optional independent provider, explicitly enabled in Streamlit Secrets.
-
-    Never silently transmit educational content to a different service.
-    Returns None when external processing has not been authorized/configured.
-    """
-    if not st.secrets.get('OPENROUTER_ENABLED', False):
+    """Виконує резервну перевірку через OpenRouter, не приховуючи причини відмови."""
+    # Never log tokens or send them to the browser.
+    st.session_state.pop('_tot_external_last_error', None)
+    enabled = st.secrets.get('OPENROUTER_ENABLED', False)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ('true', '1', 'yes', 'on')
+    if not enabled:
+        st.session_state['_tot_external_last_error'] = (
+            'OpenRouter вимкнено: OPENROUTER_ENABLED має бути true на верхньому рівні Secrets.')
         return None
     api_key = str(st.secrets.get('OPENROUTER_API_KEY', '')).strip()
     if not api_key:
+        st.session_state['_tot_external_last_error'] = (
+            'Немає OPENROUTER_API_KEY на верхньому рівні Streamlit Secrets.')
         return None
     has_images = any('inline_data' in part for part in parts)
-    model_setting = 'OPENROUTER_VISION_MODEL' if has_images else 'OPENROUTER_TEXT_MODEL'
-    model = str(st.secrets.get(model_setting, 'openrouter/free')).strip()
-    messages = []
+    setting = 'OPENROUTER_VISION_MODEL' if has_images else 'OPENROUTER_TEXT_MODEL'
+    model = str(st.secrets.get(setting, 'openrouter/free')).strip() or 'openrouter/free'
     content = []
     for part in parts:
         if 'text' in part:
@@ -496,56 +500,86 @@ def _external_json_fallback(parts, expected):
             mime = str(data.get('mime_type', 'image/jpeg'))
             content.append({'type': 'image_url', 'image_url': {
                 'url': 'data:' + mime + ';base64,' + data['data']}})
-    messages.append({'role': 'user', 'content': content})
-    # The configured model must accept images for visual checks. If it does not,
-    # the response will fail and the criterion remains pending rather than fabricated.
+    schema_hint = {
+        'text': '{"items":[{"criterion":"назва критерію", "present":true,"evidence":["цитата"]}]}',
+        'points': '{"points":[{"label":"назва","quote":"цитата"}]}',
+        'visual': '{"links":[{"point_id":1,"slide":1,"evidence":"видимий зміст","kind":"схема"}],"supports_lesson":true}',
+    }.get(expected, '{}')
+    messages = [
+        {'role': 'system', 'content':
+            'Ти перевіряєш навчальні матеріали українською мовою. '
+            'Поверни РІВНО один коректний об’єкт JSON без Markdown, коментарів і пояснень. '
+            'Структура: ' + schema_hint + '. Не вигадуй доказів.'},
+        {'role': 'user', 'content': content},
+    ]
     request_body = {
-        'model': model,
-        'messages': messages,
-        'temperature': 0,
-        'max_tokens': 1800 if expected == 'text' else 1000,
+        'model': model, 'messages': messages, 'temperature': 0,
+        'max_tokens': 3500 if expected == 'text' else 2000,
     }
     try:
-        with httpx.Client(timeout=httpx.Timeout(connect=10, read=50, write=20, pool=10)) as client:
+        with httpx.Client(timeout=httpx.Timeout(connect=12, read=85, write=30, pool=10)) as client:
             response = client.post('https://openrouter.ai/api/v1/chat/completions',
                 headers={'Authorization': 'Bearer ' + api_key,
-                         'Content-Type': 'application/json'}, json=request_body)
+                         'Content-Type': 'application/json',
+                         'HTTP-Referer': 'https://education-material-review.streamlit.app',
+                         'X-Title': 'Education Material Review'}, json=request_body)
         if response.status_code >= 400:
+            # Avoid echoing the request body or any secret from upstream.
+            try:
+                err = response.json().get('error', {})
+                description = str(err.get('message', ''))[:230]
+            except (ValueError, AttributeError, TypeError):
+                description = ''
             st.session_state['_tot_external_last_error'] = (
-                f'OpenRouter HTTP {response.status_code}: {response.text[:200]}')
+                f'OpenRouter HTTP {response.status_code}: {description}')
             return None
         body = response.json()
-        choice = (body.get('choices') or [{}])[0]
-        answer = (choice.get('message') or {}).get('content', '')
+        choices = body.get('choices') or []
+        if not choices:
+            st.session_state['_tot_external_last_error'] = 'OpenRouter повернув порожній список відповідей.'
+            return None
+        choice = choices[0]
+        message = choice.get('message') or {}
+        answer = message.get('content') or ''
         if isinstance(answer, list):
-            answer = '\n'.join(x.get('text','') for x in answer if isinstance(x,dict))
-        if not isinstance(answer, str):
+            answer = '\n'.join(x.get('text', '') for x in answer if isinstance(x, dict))
+        if not isinstance(answer, str) or not answer.strip():
+            reason = str(choice.get('finish_reason') or '')
+            st.session_state['_tot_external_last_error'] = (
+                f'OpenRouter не повернув текст JSON (finish_reason={reason}).')
             return None
         clean = answer.strip()
-        if clean.startswith('```'):
-            clean = re.sub(r'^```(?:json)?\s*', '', clean, flags=re.I)
-            clean = re.sub(r'\s*```$', '', clean)
+        clean = re.sub(r'^```(?:json)?\s*', '', clean, flags=re.I)
+        clean = re.sub(r'\s*```$', '', clean)
         try:
             data = json.loads(clean)
-        except json.JSONDecodeError:
-            # A few models add prose before/after an otherwise valid object.
+        except (json.JSONDecodeError, ValueError):
             start, end = clean.find('{'), clean.rfind('}')
             if start < 0 or end <= start:
+                st.session_state['_tot_external_last_error'] = (
+                    'OpenRouter повернув текст без об’єкта JSON.')
                 return None
-            data = json.loads(clean[start:end + 1])
-        if not isinstance(data, dict):
+            try:
+                data = json.loads(clean[start:end + 1])
+            except (json.JSONDecodeError, ValueError):
+                st.session_state['_tot_external_last_error'] = (
+                    'OpenRouter повернув незавершений або некоректний JSON.')
+                return None
+        fields = {'text':'items','points':'points','visual':'links'}
+        field = fields.get(expected)
+        if not isinstance(data, dict) or (field and not isinstance(data.get(field), list)):
+            st.session_state['_tot_external_last_error'] = (
+                'OpenRouter повернув JSON без обов’язкового поля ' + str(field) + '.')
             return None
-        if expected == 'text' and not isinstance(data.get('items'), list):
-            return None
-        if expected == 'points' and not isinstance(data.get('points'), list):
-            return None
-        if expected == 'visual' and (not isinstance(data.get('links'), list)
-                or not isinstance(data.get('supports_lesson'), bool)):
+        if expected == 'visual' and not isinstance(data.get('supports_lesson'), bool):
+            st.session_state['_tot_external_last_error'] = (
+                'OpenRouter не повернув supports_lesson як true/false.')
             return None
         st.session_state['_tot_last_success_model'] = 'OpenRouter: ' + model
         return data
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-        st.session_state['_tot_external_last_error'] = type(exc).__name__ + ': ' + str(exc)[:160]
+        st.session_state['_tot_external_last_error'] = (
+            'OpenRouter ' + type(exc).__name__ + ': ' + str(exc)[:160])
         return None
 
 def _gemini_json(parts, api_key, model, expected=None):
@@ -615,7 +649,7 @@ def _gemini_json(parts, api_key, model, expected=None):
     tried = []
     timeout = httpx.Timeout(connect=10.0, read=35.0, write=20.0, pool=10.0)
     with httpx.Client(timeout=timeout) as client:
-        for candidate_model in choices:
+        for candidate_model in (choices if api_key else []):
             if float(blocked.get(candidate_model, 0) or 0) > now:
                 tried.append(f'{candidate_model}: тимчасово заблокована після API-помилки')
                 continue
@@ -706,7 +740,9 @@ def _gemini_json(parts, api_key, model, expected=None):
                     details = response.json().get('error', {}).get('message', '')
                 except (ValueError, TypeError, AttributeError):
                     details = ''
-                raise RuntimeError(f'Gemini {candidate_model} HTTP {status}: {str(details)[:350]}')
+                tried.append(f'{candidate_model}: HTTP {status} — {str(details)[:180]}')
+                blocked[candidate_model] = time.time() + (3600 if status in (401, 403) else 120)
+                continue
             try:
                 obj = _parse_gemini_response(response.json())
             except (GeminiOutputError, ValueError, TypeError):
@@ -728,8 +764,8 @@ def _gemini_json(parts, api_key, model, expected=None):
     if alternative is not None:
         return alternative
     detail = st.session_state.get('_tot_external_last_error', '')
-    if st.secrets.get('OPENROUTER_ENABLED', False) and detail:
-        tried.append('Зовнішній резерв: ' + str(detail)[:180])
+    if detail:
+        tried.append('OpenRouter: ' + str(detail)[:230])
     raise GeminiTransientError(
         'Доступні моделі не опрацювали запит; збережено вже виконане. '
         + '; '.join(tried))
@@ -1114,7 +1150,7 @@ def render_tot_tz_review():
         if 'tot_diagnostic_result' in st.session_state:
             st.json(st.session_state['tot_diagnostic_result'])
     st.caption('Пункт 3.2 · завантаження папками або ZIP · три таблиці · один рядок на урок')
-    st.warning('Для змістової перевірки текст файлів передається до Gemini API. Не завантажуйте матеріали без дозволу на таке передавання.')
+    st.warning('Для змістової перевірки дані файлів передаються до Gemini API, а за увімкненого резерву — також до OpenRouter. Переконайтеся, що таке передавання дозволено.')
     subject = st.text_input('Навчальний предмет', key='tot_subject')
     grade = st.selectbox('Клас', list(range(5, 13)), key='tot_grade')
     mode = st.radio('Завантаження матеріалів', ['Папка', 'ZIP-архів'], horizontal=True, key='tot_source')
@@ -1139,6 +1175,9 @@ def render_tot_tz_review():
         st.warning(note)
 
     ai_key = st.secrets.get('GEMINI_API_KEY', '')
+    external_enabled = str(st.secrets.get('OPENROUTER_ENABLED', False)).lower() in ('true', '1', 'yes', 'on')
+    external_available = external_enabled and bool(str(st.secrets.get('OPENROUTER_API_KEY', '')).strip())
+    ai_available = bool(ai_key) or external_available
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
     backup_model = st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)
     third_model = str(st.secrets.get('GEMINI_THIRD_MODEL', THIRD_MODEL_DEFAULT)).strip()
@@ -1146,7 +1185,7 @@ def render_tot_tz_review():
         third_model = THIRD_MODEL_DEFAULT
     st.caption('Порядок текстової перевірки: Gemini 3.1 Flash Lite → Gemini 3.5 Flash Lite → '
                'Gemini 3.8 Flash → Gemma 4 26B → Gemma 4 31B (також для слайдів, якщо API приймає зображення). '
-               'Візуальну перевірку слайдів виконують тільки Gemini. '
+               'Візуальну перевірку слайдів також може виконувати OpenRouter, якщо повертає потрібні докази. '
                'Успішні результати зберігаються після кожної частини.')
     st.caption('Змістові критерії перевіряють Gemma / Gemini лише за дослівними доказами з файлу. '
                'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
@@ -1257,8 +1296,10 @@ def render_tot_tz_review():
             st.error('Запуск зупинено до звернень до Gemini: немає надійного '
                      'збереження на Google Drive. ' + str(exc))
         else:
-            if not ai_key:
-                st.warning('Ключ Gemini відсутній: технічні показники буде збережено, змістові залишаться у черзі.')
+            if external_available:
+                st.info('OpenRouter налаштований як резервний провайдер. Після невдач Google змістова перевірка продовжиться через OpenRouter.')
+            if not ai_available:
+                st.warning('Немає активного ключа Gemini або OpenRouter: змістові критерії залишаться у черзі.')
             grouped = defaultdict(lambda: defaultdict(list))
             extraction = st.progress(0, text='Підготовка локальних файлів')
             for i, (fname, raw, lesson, component) in enumerate(recognized, 1):
@@ -1278,9 +1319,9 @@ def render_tot_tz_review():
             if not current_lessons:
                 st.success('Усі доступні уроки вже опрацьовані; результати відновлено.')
             else:
-                counter = st.progress(0, text='Перевірка критеріїв Gemini')
+                counter = st.progress(0, text='Перевірка критеріїв Gemini / OpenRouter')
                 halted = False
-                gemini_unavailable = not bool(ai_key)
+                gemini_unavailable = not ai_available
                 state.setdefault('partial', {})
                 for lesson_index, lesson in enumerate(current_lessons):
                     for component, title in [('teacher', 'Конспект'),
@@ -1318,7 +1359,7 @@ def render_tot_tz_review():
                             state.setdefault('ai_cache', {})
                             if ai_cache_key in state['ai_cache']:
                                 content = state['ai_cache'][ai_cache_key]
-                            elif ai_key and parsed['text'].strip() and component != 'presentation':
+                            elif ai_available and parsed['text'].strip() and component != 'presentation':
                                 text_progress = state.setdefault('text_chunks', {}).setdefault(ai_cache_key, {})
                                 content = _gemini_evaluate(
                                     parsed['text'], component, ai_key, ai_model,
@@ -1341,7 +1382,7 @@ def render_tot_tz_review():
                                                       if n.lower().endswith('.docx')),
                                                      teacher_options[0])
                                     teacher_text = preferred[1].get('text', '')
-                                if ai_key and teacher_text:
+                                if ai_available and teacher_text:
                                     visual_key = hashlib.sha256((ai_model + '\0' +
                                         hashlib.sha256(raw).hexdigest() + '\0' +
                                         hashlib.sha256(teacher_text.encode('utf-8')).hexdigest()
@@ -1386,7 +1427,7 @@ def render_tot_tz_review():
                                 content_pending = (str(row.get('Візуалізація ключових моментів', '?')).startswith('?')
                                                    or str(row.get('Підтримка заняття / відеоуроку', '?')).startswith('?')
                                                    or any(v.get('error') for v in vstate.get('batches', {}).values())
-                                                   if teacher_text and ai_key else True)
+                                                   if teacher_text and ai_available else True)
                             else:
                                 content_pending = (not parsed['text'].strip() or
                                                    any(str(row.get(k, '?')).startswith('?') for k in
@@ -1407,15 +1448,14 @@ def render_tot_tz_review():
                                                     'file_hash': hashlib.sha256(raw).hexdigest()}
                             persist()
                         except (GeminiTransientError, GeminiOutputError) as exc:
-                            # Circuit breaker: після першої 429/503/мережевої помилки
-                            # не витрачаємо запити на решту компонентів у цьому запуску.
-                            # Натомість зберігаємо технічні параметри всіх файлів.
-                            gemini_unavailable = True
+                            # Не блокуємо весь пакет після API-помилки одного документа.
+                            # Google-моделі мають окремі cooldown, а OpenRouter викликається
+                            # на наступних незавершених частинах незалежно від Google.
                             _apply_result(row, component, parsed, content)
                             state['partial'][fkey] = {
                                 'table': title, 'row': row, 'reason': str(exc)}
                             st.warning(f'Урок {lesson}, {title}: {exc} '
-                                       'Решту пакета опрацьовуємо технічно, без запитів Gemini.')
+                                       'Компонент залишено у черзі; наступні файли продовжимо через доступні провайдери.')
                             note = f'Урок {lesson}, {title}: {exc}'
                             notes = state.setdefault('notes', [])
                             if note not in notes:
@@ -1441,8 +1481,7 @@ def render_tot_tz_review():
                 counter.empty()
                 if not halted:
                     if gemini_unavailable:
-                        st.info('Технічну перевірку пакета збережено. Змістові критерії '
-                                'відкладені до відновлення Gemini; повторних запитів у цьому запуску не було.')
+                        st.info('Технічну перевірку збережено. Змістовий аналіз очікує доступного API-провайдера.')
                     else:
                         st.success('Доступні компоненти пакета перевірено й збережено.')
 
@@ -1450,7 +1489,7 @@ def render_tot_tz_review():
     tables, notes = report_state()
     if any(tables.values()):
         _render_tot_tables(tables, notes)
-    st.caption('Повна змістова перевірка можлива тільки після успішних відповідей Gemini. '
+    st.caption('Повна змістова перевірка можлива тільки після успішних відповідей Gemini або OpenRouter. '
                'Технічно перевірені документи зі знаком ? не вважаються повністю перевіреними.')
     st.download_button('Резервна копія прогресу (JSON)',
                        data=_checkpoint_download(state),
