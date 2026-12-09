@@ -356,8 +356,8 @@ def _gemini_evaluate(text, component, api_key, model):
         parsed = _gemini_json([{'text': prompt}], api_key, model, expected='text')
         incoming = parsed.get('items', [])
     except GeminiOutputError:
-        # The model failed to format output; do not mislabel any criterion as a failure.
-        return {name: 'Не підтверджено' for name in names}
+        # A formatting failure is an unfinished API evaluation, never a completed review.
+        raise
     result = {name: 'Не підтверджено' for name in names}
     for item in incoming:
         if not isinstance(item, dict):
@@ -591,12 +591,15 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
     # Не витрачаємо Gemini на ключові моменти, якщо презентацію не вдалось візуалізувати.
     pdf_raw = _slide_pdf(raw, filename)
     points = state.get('points')
-    if points is None:
+    if points is None or state.get('points_error'):
         try:
             points = _teacher_key_points(teacher_text, api_key, model)
-        except GeminiOutputError:
-            points = []
+            state.pop('points_error', None)
+        except GeminiOutputError as exc:
             state['points_error'] = 'Не вдалося отримати структурований перелік ключових моментів.'
+            if checkpoint:
+                checkpoint()
+            raise GeminiOutputError('Перелік ключових моментів не отримано; презентація залишається у черзі.') from exc
         state['points'] = points
         if points:
             state['points_model'] = st.session_state.get('_tot_last_success_model', model)
@@ -609,7 +612,7 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
     batch_results = state.setdefault('batches', {})
     for batch in batches:
         batch_id = str(batch[0][0])
-        if batch_id in batch_results:
+        if batch_id in batch_results and not batch_results[batch_id].get('error'):
             continue
         permitted = [n for n, _ in batch]
         prompt = (
@@ -631,13 +634,13 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
                         'data': base64.b64encode(jpg).decode('ascii')}})
         try:
             response = _gemini_json(parts, api_key, model, expected='visual')
-        except GeminiOutputError:
-            # Model formatting error is not a TЗ violation. Keep all previous batches.
+        except GeminiOutputError as exc:
+            # Preserve successful batches; reattempt only this failed batch next time.
             batch_results[batch_id] = {'links': [], 'supports': False,
                                        'error': 'Не отримано структурованої відповіді Gemini'}
             if checkpoint:
                 checkpoint()
-            continue
+            raise GeminiOutputError('Неправильна відповідь для пакета слайдів; залишено у черзі.') from exc
         valid = []
         for link in response.get('links', []):
             if not isinstance(link, dict):
@@ -906,6 +909,24 @@ def render_tot_tz_review():
             for criterion, value in list(saved_item['row'].items()):
                 if value == 'Так*':
                     saved_item['row'][criterion] = 'Так'
+    # Upgrade old checkpoints: a technically processed file with unverified AI
+    # criteria is NOT a completed content review. Reuse its existing technical row.
+    state.setdefault('partial', {})
+    for old_key, old_record in list(state.get('files', {}).items()):
+        if not isinstance(old_record, dict):
+            continue
+        old_row = old_record.get('row', {})
+        kind = {'Конспект': 'teacher', 'Робочий аркуш': 'worksheet',
+                'Презентація': 'presentation'}.get(old_record.get('table'))
+        if kind is None or not isinstance(old_row, dict):
+            continue
+        required = ([*CRITERIA[kind]] if kind == 'teacher' else
+                    ['Типи завдань', 'Рівні складності', 'Поля відповідей', 'Рефлексія',
+                     'Глосарій', 'Призначення'] if kind == 'worksheet' else
+                    ['Візуалізація ключових моментів', 'Підтримка заняття / відеоуроку'])
+        if any(str(old_row.get(k, '?')).startswith('?') for k in required):
+            state['partial'].setdefault(old_key, old_record)
+            del state['files'][old_key]
     done = set(state.get('files', {}))
     all_lessons = sorted({lesson for _, _, lesson, _ in recognized})
     complete = []
@@ -915,7 +936,7 @@ def render_tot_tz_review():
             complete.append(lesson)
     st.write(f'Збережено результатів за компонентами: **{len(done)}**; '
              f'повністю завершено уроків: **{len(complete)}/{len(all_lessons)}**; '
-             f'технічних проміжних результатів: **{len(state.get("partial", {}))}**.')
+             f'у черзі на змістову перевірку: **{len(state.get("partial", {}))}**.')
     st.caption('За один запуск обробляємо весь пакет. Успішні результати зберігаються; '
                'після недоступності Gemini технічна перевірка триває без повторних запитів.')
 
@@ -961,8 +982,7 @@ def render_tot_tz_review():
                      'збереження на Google Drive. ' + str(exc))
         else:
             if not ai_key:
-                st.error('GEMINI_API_KEY не налаштовано; змістову перевірку не запускали.')
-                return
+                st.warning('Ключ Gemini відсутній: технічні показники буде збережено, змістові залишаться у черзі.')
             grouped = defaultdict(lambda: defaultdict(list))
             extraction = st.progress(0, text='Підготовка локальних файлів')
             for i, (fname, raw, lesson, component) in enumerate(recognized, 1):
@@ -984,7 +1004,7 @@ def render_tot_tz_review():
             else:
                 counter = st.progress(0, text='Перевірка критеріїв Gemini')
                 halted = False
-                gemini_unavailable = False
+                gemini_unavailable = not bool(ai_key)
                 state.setdefault('partial', {})
                 for lesson_index, lesson in enumerate(current_lessons):
                     for component, title in [('teacher', 'Конспект'),
@@ -1081,12 +1101,32 @@ def render_tot_tz_review():
                                 used_models = sorted(set(
                                     ([vstate.get('points_model')] if vstate.get('points_model') else []) +
                                     [x.get('model') for x in vstate.get('batches', {}).values() if x.get('model')]))
+                            # Mark complete only when every required content check ran.
+                            if component == 'presentation':
+                                content_pending = (str(row.get('Візуалізація ключових моментів', '?')).startswith('?')
+                                                   or str(row.get('Підтримка заняття / відеоуроку', '?')).startswith('?')
+                                                   or any(v.get('error') for v in vstate.get('batches', {}).values())
+                                                   if teacher_text and ai_key else True)
+                            else:
+                                content_pending = (not parsed['text'].strip() or
+                                                   any(str(row.get(k, '?')).startswith('?') for k in
+                                                       (CRITERIA['teacher'] if component == 'teacher' else
+                                                        ['Типи завдань', 'Рівні складності', 'Поля відповідей',
+                                                         'Рефлексія', 'Глосарій', 'Призначення'])))
+                            if content_pending:
+                                state['partial'][fkey] = {
+                                    'table': title, 'row': row,
+                                    'reason': 'Змістові критерії ще не завершено',
+                                    'file_hash': hashlib.sha256(raw).hexdigest(),
+                                }
+                                persist()
+                                continue
                             state['partial'].pop(fkey, None)
                             state['files'][fkey] = {'table': title, 'row': row,
                                                     'models_used': used_models,
                                                     'file_hash': hashlib.sha256(raw).hexdigest()}
                             persist()
-                        except GeminiTransientError as exc:
+                        except (GeminiTransientError, GeminiOutputError) as exc:
                             # Circuit breaker: після першої 429/503/мережевої помилки
                             # не витрачаємо запити на решту компонентів у цьому запуску.
                             # Натомість зберігаємо технічні параметри всіх файлів.
@@ -1134,3 +1174,4 @@ def render_tot_tz_review():
                        data=_checkpoint_download(state),
                        file_name='tot_checkpoint_backup.json', mime='application/json',
                        key='tot_checkpoint_backup')
+
