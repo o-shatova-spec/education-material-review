@@ -42,6 +42,7 @@ MIN_SLIDES = 10
 MIN_WORKSHEET_PAGES = 1
 CHECKPOINT_VERSION = 3
 LESSONS_PER_CLICK = 1000  # Усі уроки за запуск; контрольні точки після компонентів
+BACKUP_MODEL_DEFAULT = 'gemini-3.5-flash-lite'
 
 CRITERIA = {
     'teacher': [
@@ -441,7 +442,11 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
 
 
 def _gemini_json(parts, api_key, model, expected=None):
-    """Validate strict JSON; retry only an invalid model response, at most once."""
+    """Одна спроба основною, при 429/5xx — одна резервною моделлю.
+
+    Повертаємо лише валідний JSON. Фактична модель фіксується в session_state,
+    а викликач зберігає її в контрольній точці разом із результатом.
+    """
     response_schema = None
     if expected == 'visual':
         response_schema = {
@@ -483,37 +488,55 @@ def _gemini_json(parts, api_key, model, expected=None):
         config['responseSchema'] = response_schema
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
-    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-    # Один HTTP-запит: не чекаємо 3 x 120 секунд при 503.
-    # Окреме повторне звернення допускається для неправильно сформованого JSON,
-    # але НЕ для тимчасової недоступності Gemini.
+    backup = str(st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)).strip()
+    choices = list(dict.fromkeys([x for x in [model, backup] if x]))
+    now = time.time()
+    # Не звертаємося до моделі, яка щойно вичерпала квоту.
+    blocked = st.session_state.setdefault('_tot_model_block_until', {})
+    tried = []
     timeout = httpx.Timeout(connect=12.0, read=45.0, write=20.0, pool=10.0)
     with httpx.Client(timeout=timeout) as client:
-        try:
-            response = client.post(url, params={'key': api_key}, json=body)
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
-            raise GeminiTransientError('Gemini: тимчасова мережева помилка; повтори не виконувалися.') from exc
-        status = response.status_code
-        if status in (429, 500, 502, 503, 504):
-            raise GeminiTransientError(f'Gemini HTTP {status}; запит відкладено без повторних спроб.')
-        if status >= 400:
+        for candidate_model in choices:
+            if float(blocked.get(candidate_model, 0) or 0) > now:
+                tried.append(f'{candidate_model}: тимчасово заблокована після API-помилки')
+                continue
+            url = ('https://generativelanguage.googleapis.com/v1beta/models/'
+                   f'{candidate_model}:generateContent')
             try:
-                details = response.json().get('error', {}).get('message', '')
-            except (ValueError, TypeError, AttributeError):
-                details = ''
-            raise RuntimeError(f'Gemini HTTP {status}: {str(details)[:300]}')
-        try:
-            obj = _parse_gemini_response(response.json())
-        except (ValueError, TypeError) as exc:
-            raise GeminiOutputError('Gemini повернув некоректний JSON.') from exc
-        if expected == 'visual' and (not isinstance(obj.get('links'), list)
-                or not isinstance(obj.get('supports_lesson'), bool)):
-            raise GeminiOutputError('Невірна структура links/supports_lesson.')
-        if expected == 'points' and not isinstance(obj.get('points'), list):
-            raise GeminiOutputError('Невірна структура points.')
-        if expected == 'text' and not isinstance(obj.get('items'), list):
-            raise GeminiOutputError('Невірна структура items.')
-        return obj
+                response = client.post(url, params={'key': api_key}, json=body)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                blocked[candidate_model] = time.time() + 600
+                tried.append(f'{candidate_model}: мережева помилка ({type(exc).__name__})')
+                continue
+            status = response.status_code
+            if status in (429, 500, 502, 503, 504):
+                # 429 може бути денним лімітом; не спамимо повторними запитами.
+                blocked[candidate_model] = time.time() + (86400 if status == 429 else 900)
+                tried.append(f'{candidate_model}: HTTP {status}')
+                continue
+            if status >= 400:
+                try:
+                    details = response.json().get('error', {}).get('message', '')
+                except (ValueError, TypeError, AttributeError):
+                    details = ''
+                raise RuntimeError(f'Gemini {candidate_model} HTTP {status}: {str(details)[:350]}')
+            try:
+                obj = _parse_gemini_response(response.json())
+            except (ValueError, TypeError) as exc:
+                raise GeminiOutputError(
+                    f'{candidate_model}: не вдалося прочитати JSON відповіді.') from exc
+            if expected == 'visual' and (not isinstance(obj.get('links'), list)
+                    or not isinstance(obj.get('supports_lesson'), bool)):
+                raise GeminiOutputError('Невірна структура links/supports_lesson.')
+            if expected == 'points' and not isinstance(obj.get('points'), list):
+                raise GeminiOutputError('Невірна структура points.')
+            if expected == 'text' and not isinstance(obj.get('items'), list):
+                raise GeminiOutputError('Невірна структура items.')
+            st.session_state['_tot_last_success_model'] = candidate_model
+            return obj
+    raise GeminiTransientError(
+        'Недоступні основна та резервна моделі; технічний аналіз триває. '
+        + '; '.join(tried))
 
 
 def _teacher_key_points(text, api_key, model):
@@ -575,6 +598,8 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
             points = []
             state['points_error'] = 'Не вдалося отримати структурований перелік ключових моментів.'
         state['points'] = points
+        if points:
+            state['points_model'] = st.session_state.get('_tot_last_success_model', model)
         if checkpoint:
             checkpoint()
     if not points:
@@ -623,7 +648,8 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
                     and slide in permitted and len(evidence) >= 8:
                 valid.append([i, slide, evidence[:160], str(link.get('kind', ''))])
         batch_results[batch_id] = {'links': valid,
-                                   'supports': response.get('supports_lesson') is True}
+                                   'supports': response.get('supports_lesson') is True,
+                                   'model': st.session_state.get('_tot_last_success_model', model)}
         if checkpoint:
             checkpoint()
     covered = {item[0] for result in batch_results.values() for item in result['links']}
@@ -847,6 +873,9 @@ def render_tot_tz_review():
 
     ai_key = st.secrets.get('GEMINI_API_KEY', '')
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
+    backup_model = st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)
+    st.caption(f'Основна модель: {ai_model}; резервна: {backup_model}. '
+               'При 429/503 автоматично використовується резервна без повторів.')
     st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
                'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
     if not recognized or not subject.strip():
@@ -917,7 +946,11 @@ def render_tot_tz_review():
                                           'Урок': lesson, 'Формат': 'Немає / не перевірено'})
         for table in tables:
             tables[table].sort(key=lambda x: int(x['Урок']))
-        return tables, list(problems) + state.get('notes', [])
+        provenance = [f'Урок {key.split("|")[0]}, компонент {key.split("|")[1]}: '
+                      + ', '.join(item.get('models_used') or [])
+                      for key, item in state.get('files', {}).items()
+                      if item.get('models_used')]
+        return tables, list(problems) + provenance + state.get('notes', [])
 
     if st.button('Перевірити / продовжити пакет', type='primary', key='tot_run_bulk'):
         try:
@@ -992,8 +1025,14 @@ def render_tot_tz_review():
                             elif ai_key and parsed['text'].strip() and component != 'presentation':
                                 content = _cached_ai(parsed['text'], component, ai_key, ai_model)
                                 state['ai_cache'][ai_cache_key] = content
+                                state.setdefault('ai_cache_models', {})[ai_cache_key] = (
+                                    st.session_state.get('_tot_last_success_model', ai_model))
                                 persist()  # Save the completed Gemini call immediately.
                             _apply_result(row, component, parsed, content)
+                            used_models = []
+                            if component != 'presentation' and parsed['text'].strip():
+                                used_models = [state.get('ai_cache_models', {}).get(
+                                    ai_cache_key, ai_model)]
                             if component == 'presentation':
                                 teacher_options = grouped[lesson].get('teacher', [])
                                 teacher_text = ''
@@ -1038,8 +1077,13 @@ def render_tot_tz_review():
                                     row['Підтримка заняття / відеоуроку'] = purpose
                                     state.setdefault('notes', []).extend(
                                         f'Урок {lesson} · {fname}: {n}' for n in evidence)
+                            if component == 'presentation':
+                                used_models = sorted(set(
+                                    ([vstate.get('points_model')] if vstate.get('points_model') else []) +
+                                    [x.get('model') for x in vstate.get('batches', {}).values() if x.get('model')]))
                             state['partial'].pop(fkey, None)
                             state['files'][fkey] = {'table': title, 'row': row,
+                                                    'models_used': used_models,
                                                     'file_hash': hashlib.sha256(raw).hexdigest()}
                             persist()
                         except GeminiTransientError as exc:
