@@ -473,8 +473,11 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
 
 
 def _external_json_fallback(parts, expected):
-    """Виконує резервну перевірку через OpenRouter, не приховуючи причини відмови."""
-    # Never log tokens or send them to the browser.
+    """OpenRouter fallback with bounded retries when a router model spends its token budget.
+
+    A reply with finish_reason=length and no content is NOT a valid review result.
+    Do not cache it as complete; try a specific non-reasoning free model once.
+    """
     st.session_state.pop('_tot_external_last_error', None)
     enabled = st.secrets.get('OPENROUTER_ENABLED', False)
     if isinstance(enabled, str):
@@ -496,91 +499,106 @@ def _external_json_fallback(parts, expected):
         if 'text' in part:
             content.append({'type': 'text', 'text': str(part['text'])})
         elif 'inline_data' in part:
-            data = part['inline_data']
-            mime = str(data.get('mime_type', 'image/jpeg'))
+            img = part['inline_data']
             content.append({'type': 'image_url', 'image_url': {
-                'url': 'data:' + mime + ';base64,' + data['data']}})
+                'url': 'data:' + str(img.get('mime_type', 'image/jpeg')) + ';base64,' + img['data']}})
     schema_hint = {
-        'text': '{"items":[{"criterion":"назва критерію", "present":true,"evidence":["цитата"]}]}',
+        'text': '{"items":[{"criterion":"точна назва","present":true,"evidence":["дослівна цитата"]}]}',
         'points': '{"points":[{"label":"назва","quote":"цитата"}]}',
         'visual': '{"links":[{"point_id":1,"slide":1,"evidence":"видимий зміст","kind":"схема"}],"supports_lesson":true}',
     }.get(expected, '{}')
     messages = [
         {'role': 'system', 'content':
-            'Ти перевіряєш навчальні матеріали українською мовою. '
-            'Поверни РІВНО один коректний об’єкт JSON без Markdown, коментарів і пояснень. '
-            'Структура: ' + schema_hint + '. Не вигадуй доказів.'},
+            'Ти експерт з перевірки навчальних матеріалів. Поверни ЛИШЕ короткий '
+            'валідний JSON без Markdown і пояснень. Структура: ' + schema_hint + '. '
+            'Не вигадуй доказів. На кожен доведений критерій 1 коротка точна цитата; '
+            'для типів завдань і рівнів складності дозволено 2-3 цитати. '
+            'Не повторюй текст документа у відповіді.'},
         {'role': 'user', 'content': content},
     ]
-    request_body = {
-        'model': model, 'messages': messages, 'temperature': 0,
-        'max_tokens': 3500 if expected == 'text' else 2000,
-    }
+    required = {'text': 'items', 'points': 'points', 'visual': 'links'}
+    selected = [model]
+    # Router may select a reasoning-heavy model and return only reasoning tokens.
+    # Use a known explicitly named free text model on the next attempt; never use
+    # a text-only model to analyze slide images.
+    if not has_images and model == 'openrouter/free':
+        selected.append('recursive/flint-v1.1:free')
+    selected = list(dict.fromkeys(selected))
+    errors = []
     try:
-        with httpx.Client(timeout=httpx.Timeout(connect=12, read=85, write=30, pool=10)) as client:
-            response = client.post('https://openrouter.ai/api/v1/chat/completions',
-                headers={'Authorization': 'Bearer ' + api_key,
-                         'Content-Type': 'application/json',
-                         'HTTP-Referer': 'https://education-material-review.streamlit.app',
-                         'X-Title': 'Education Material Review'}, json=request_body)
-        if response.status_code >= 400:
-            # Avoid echoing the request body or any secret from upstream.
-            try:
-                err = response.json().get('error', {})
-                description = str(err.get('message', ''))[:230]
-            except (ValueError, AttributeError, TypeError):
-                description = ''
-            st.session_state['_tot_external_last_error'] = (
-                f'OpenRouter HTTP {response.status_code}: {description}')
-            return None
-        body = response.json()
-        choices = body.get('choices') or []
-        if not choices:
-            st.session_state['_tot_external_last_error'] = 'OpenRouter повернув порожній список відповідей.'
-            return None
-        choice = choices[0]
-        message = choice.get('message') or {}
-        answer = message.get('content') or ''
-        if isinstance(answer, list):
-            answer = '\n'.join(x.get('text', '') for x in answer if isinstance(x, dict))
-        if not isinstance(answer, str) or not answer.strip():
-            reason = str(choice.get('finish_reason') or '')
-            st.session_state['_tot_external_last_error'] = (
-                f'OpenRouter не повернув текст JSON (finish_reason={reason}).')
-            return None
-        clean = answer.strip()
-        clean = re.sub(r'^```(?:json)?\s*', '', clean, flags=re.I)
-        clean = re.sub(r'\s*```$', '', clean)
-        try:
-            data = json.loads(clean)
-        except (json.JSONDecodeError, ValueError):
-            start, end = clean.find('{'), clean.rfind('}')
-            if start < 0 or end <= start:
-                st.session_state['_tot_external_last_error'] = (
-                    'OpenRouter повернув текст без об’єкта JSON.')
-                return None
-            try:
-                data = json.loads(clean[start:end + 1])
-            except (json.JSONDecodeError, ValueError):
-                st.session_state['_tot_external_last_error'] = (
-                    'OpenRouter повернув незавершений або некоректний JSON.')
-                return None
-        fields = {'text':'items','points':'points','visual':'links'}
-        field = fields.get(expected)
-        if not isinstance(data, dict) or (field and not isinstance(data.get(field), list)):
-            st.session_state['_tot_external_last_error'] = (
-                'OpenRouter повернув JSON без обов’язкового поля ' + str(field) + '.')
-            return None
-        if expected == 'visual' and not isinstance(data.get('supports_lesson'), bool):
-            st.session_state['_tot_external_last_error'] = (
-                'OpenRouter не повернув supports_lesson як true/false.')
-            return None
-        st.session_state['_tot_last_success_model'] = 'OpenRouter: ' + model
-        return data
-    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-        st.session_state['_tot_external_last_error'] = (
-            'OpenRouter ' + type(exc).__name__ + ': ' + str(exc)[:160])
-        return None
+        with httpx.Client(timeout=httpx.Timeout(connect=12, read=90, write=30, pool=10)) as client:
+            for candidate in selected:
+                request_body = {
+                    'model': candidate,
+                    'messages': messages,
+                    'temperature': 0,
+                    'max_tokens': 6000 if expected == 'text' else 4000,
+                    # Avoid wasting the whole output budget on hidden reasoning.
+                    'reasoning': {'enabled': False},
+                }
+                try:
+                    response = client.post('https://openrouter.ai/api/v1/chat/completions',
+                        headers={'Authorization': 'Bearer ' + api_key,
+                                 'Content-Type': 'application/json',
+                                 'HTTP-Referer': 'https://education-material-review.streamlit.app',
+                                 'X-Title': 'Education Material Review'}, json=request_body)
+                except httpx.HTTPError as exc:
+                    errors.append(candidate + ': ' + type(exc).__name__)
+                    continue
+                if response.status_code >= 400:
+                    try:
+                        err = response.json().get('error', {})
+                        description = str(err.get('message', ''))[:160]
+                    except (ValueError, AttributeError, TypeError):
+                        description = ''
+                    errors.append(f'{candidate}: HTTP {response.status_code} {description}')
+                    continue
+                try:
+                    body = response.json()
+                except ValueError:
+                    errors.append(candidate + ': відповідь API не є JSON')
+                    continue
+                choices = body.get('choices') or []
+                if not choices:
+                    errors.append(candidate + ': порожній список відповідей')
+                    continue
+                choice = choices[0]
+                answer = (choice.get('message') or {}).get('content') or ''
+                if isinstance(answer, list):
+                    answer = '\n'.join(x.get('text', '') for x in answer if isinstance(x, dict))
+                reason = str(choice.get('finish_reason') or '')
+                served_model = str(body.get('model') or candidate)
+                if not isinstance(answer, str) or not answer.strip():
+                    errors.append(f'{served_model}: порожній JSON (finish_reason={reason})')
+                    continue
+                clean = re.sub(r'^```(?:json)?\s*', '', answer.strip(), flags=re.I)
+                clean = re.sub(r'\s*```$', '', clean)
+                try:
+                    data = json.loads(clean)
+                except (json.JSONDecodeError, ValueError):
+                    start, end = clean.find('{'), clean.rfind('}')
+                    if start < 0 or end <= start:
+                        errors.append(f'{served_model}: обрізаний JSON (finish_reason={reason})')
+                        continue
+                    try:
+                        data = json.loads(clean[start:end + 1])
+                    except (json.JSONDecodeError, ValueError):
+                        errors.append(f'{served_model}: незавершений JSON (finish_reason={reason})')
+                        continue
+                field = required.get(expected)
+                if not isinstance(data, dict) or (field and not isinstance(data.get(field), list)):
+                    errors.append(f'{served_model}: немає списку {field}')
+                    continue
+                if expected == 'visual' and not isinstance(data.get('supports_lesson'), bool):
+                    errors.append(f'{served_model}: немає supports_lesson')
+                    continue
+                st.session_state['_tot_last_success_model'] = 'OpenRouter: ' + served_model
+                st.session_state['_tot_external_last_error'] = ''
+                return data
+    except (ValueError, KeyError, TypeError) as exc:
+        errors.append('OpenRouter: ' + type(exc).__name__)
+    st.session_state['_tot_external_last_error'] = '; '.join(errors)[-500:] or 'OpenRouter не повернув результат.'
+    return None
 
 def _gemini_json(parts, api_key, model, expected=None):
     """По одній спробі на модель: основна, резервна і третя.
