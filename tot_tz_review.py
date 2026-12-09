@@ -1,525 +1,489 @@
-"""Перевірка ТЗ для ТОТ: пункт 3.2, три компоненти комплекту.
+"""Перевірка ТЗ для ТОТ (п. 3.2): пакет папок/ZIP, три таблиці.
 
-Одна підсумкова таблиця. Жодної зміни Google Sheets/Drive.
-Вміст перевіряється локальними ознаками: позитивний збіг не є
-підтвердженням педагогічної якості або функціонального призначення.
+Кількісні та форматні перевірки: локальний код.
+Змістові перевірки: Gemini із перевірюваними буквальними доказами.
+Жодних записів у Google Sheets або Drive.
 """
-import csv
-import hashlib
-import re
-from collections import Counter, defaultdict
-import pandas as pd
-from io import BytesIO, StringIO
+from __future__ import annotations
 
+import hashlib
+import io
+import json
+import re
+import time
+from collections import defaultdict
+from pathlib import PurePosixPath
+from zipfile import BadZipFile, ZipFile
+
+import httpx
+import pandas as pd
 import pymupdf
 import streamlit as st
 from docx import Document
 from pptx import Presentation
-from pptx.enum.shapes import MSO_SHAPE_TYPE
 
 from docx_page_counter import count_document_extent
-from tz_checks import count_extent as tz_count_extent
+from tz_checks import count_extent as fallback_count_extent
 
-COMPONENTS = {
-    'teacher_guide': 'Компонент 1. Конспект для вчителя',
-    'worksheet': 'Компонент 2. Робочий аркуш учнівства',
-    'presentation': 'Компонент 3. Презентація',
-}
+MAX_FILES = 120
+MAX_FILE_BYTES = 15 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 110 * 1024 * 1024
+MIN_SLIDES = 10
+MIN_WORKSHEET_PAGES = 1
 
-# Шаблони виявляють текстові свідчення, а не здійснюють педагогічної експертизи.
-SIGNS = {
-    'teacher_guide': [
-        ('Мета', r'\bмета\s*(?:уроку|заняття)?\s*[:—-]|\bметою\s+уроку'),
-        ('Очікувані результати', r'очікуван\w*\s+результат\w*|результат\w*\s+навчання'),
-        ('Теоретичне ядро', r'теоретич\w*|основн\w*\s+понятт\w*|ключов\w*\s+понятт\w*'),
-        ('Покроковий дизайн уроку', r'хід\s+уроку|етап\w*\s+уроку|послідовн\w*\s+(?:дій|вправ|робот)'),
-        ('Рекомендовані джерела та ресурси', r'джерел\w*|ресурс\w*|https?://|літератур\w*'),
-        ('Методичні акценти', r'методичн\w*\s+(?:акцент|рекомендац|коментар)|поради\s+вчителю'),
-        ('Система оцінювання', r'критері\w*\s+оцінюван\w*|систем\w*\s+оцінюван\w*|формувальн\w*\s+оцінюван\w*'),
-        ('Диференціація', r'диференціаці\w*|диференційован\w*|різн\w*\s+рівн\w*\s+складност'),
-        ('Рефлексія', r'рефлексі\w*|самооцінюван\w*|що\s+(?:вдалося|дізналися|було\s+складно)'),
-        ('Додатки (ключі, тексти, посилання)', r'додат\w*|ключ\w*\s+відповід\w*|https?://'),
+CRITERIA = {
+    'teacher': [
+        'Мета', 'Очікувані результати', 'Теоретичне ядро',
+        'Покроковий дизайн уроку', 'Рекомендовані джерела та ресурси',
+        'Методичні акценти', 'Система оцінювання', 'Диференціація',
+        'Рефлексія', 'Додатки', 'Методичне забезпечення роботи вчителя',
     ],
     'worksheet': [
-        ('Завдання різного типу', r'завданн\w*|вправ\w*|запитанн\w*'),
-        ('Завдання різного рівня складності', r'рівн\w*\s+складност\w*|базов\w*\s+рів\w*|поглиблен\w*|ускладнен\w*'),
-        ('Поля для відповідей', r'_{3,}|\.{4,}|відповід\w*\s*[:—-]'),
-        ('Рефлексія', r'рефлексі\w*|що\s+(?:вдалося|дізналися|було\s+складно)'),
-        ('Глосарій', r'глосарі\w*|словник\s+термін\w*|словничок'),
+        'Типи завдань', 'Рівні складності', 'Поля для відповідей',
+        'Рефлексія', 'Глосарій', 'Самостійна робота учнівства',
     ],
+    'presentation': ['Візуалізація ключових моментів', 'Підтримка заняття / відеоуроку'],
+}
+
+# Стислі критерії того, що слід довести (не просто знайти назву заголовка).
+DEFINITIONS = {
+    'Мета': 'Сформульовано мету саме цього уроку.',
+    'Очікувані результати': 'Є конкретні очікувані результати навчання.',
+    'Теоретичне ядро': 'Подано змістові пояснення ключових понять теми.',
+    'Покроковий дизайн уроку': 'Визначено послідовність етапів і дій уроку.',
+    'Рекомендовані джерела та ресурси': 'Наведено конкретні джерела, посилання або ресурси, а не лише слово «ресурси».',
+    'Методичні акценти': 'Є конкретні рекомендації вчителеві щодо проведення уроку.',
+    'Система оцінювання': 'Описано спосіб, інструмент або критерій оцінювання навчальних результатів.',
+    'Диференціація': 'Передбачено адаптацію діяльності до різних потреб або рівнів учнів.',
+    'Рефлексія': 'Є конкретна рефлексійна дія, запитання або завдання.',
+    'Додатки': 'Наявні матеріали-додатки: ключі, додаткові тексти, посилання на інтерактиви тощо.',
+    'Методичне забезпечення роботи вчителя': 'Матеріал містить практичні інструкції для проведення уроку.',
+    'Типи завдань': 'Представлено принаймні два різні типи навчальних завдань; процитувати приклади кожного.',
+    'Рівні складності': 'Представлено завдання принаймні двох рівнів складності; процитувати приклади.',
+    'Поля для відповідей': 'Є місця або вказівки для фіксації відповідей учнями.',
+    'Глосарій': 'Є терміни разом з їхніми поясненнями, а не лише заголовок «Глосарій».',
+    'Самостійна робота учнівства': 'Завдання сформульовані для самостійної діяльності учня/учениці.',
+    'Візуалізація ключових моментів': 'Візуальні об’єкти пов’язані з ключовими змістовими моментами уроку.',
+    'Підтримка заняття / відеоуроку': 'Є послідовність і зміст слайдів, придатна для синхронного заняття або відеоуроку.',
 }
 
 
-def _identify(filename):
-    n = filename.replace('\\', '/').split('/')[-1].lower().replace('_', ' ').replace('-', ' ')
-    if any(s in n for s in ('робочий аркуш', 'робочий зошит', 'worksheet')):
+def _component(name: str):
+    n = PurePosixPath(name.replace('\\', '/')).name.lower().replace('_', ' ').replace('-', ' ')
+    if any(v in n for v in ('робочий зошит', 'робочий аркуш', 'worksheet')):
         return 'worksheet'
-    if any(s in n for s in ('конспект', 'посібник вчителя', 'посібник учителя',
-                            'учительський посібник', 'teacher guide')):
-        return 'teacher_guide'
-    if n.endswith('.pptx') or any(s in n for s in ('презентац', 'слайди', 'presentation')):
+    if any(v in n for v in ('посібник учителя', 'посібник вчителя', 'учительський посібник',
+                            'конспект', 'teacher guide', 'методичний посібник')):
+        return 'teacher'
+    if n.endswith('.pptx') or any(v in n for v in ('презентац', 'presentation', 'слайди')):
         return 'presentation'
-    return 'teacher_guide' if n.endswith('.docx') else 'presentation'
+    return None
 
 
-def _ratio(w, h):
-    return bool(h) and abs(float(w) / float(h) - 16 / 9) <= 0.025
+def _lesson(path: str):
+    pieces = path.replace('\\', '/').split('/')
+    # Шукаємо номер від найближчої батьківської папки до найвіддаленішої,
+    # після цього — в назві файлу. Не вгадуємо за довільними числами всередині назви.
+    for part in list(reversed(pieces[:-1])) + [pieces[-1]]:
+        m = re.match(r'(?i)^\s*(?:урок\s*[_ .-]*)?(\d{1,3})(?=[_ .-]|$)', part)
+        if m and int(m.group(1)) >= 1:
+            return int(m.group(1))
+    return None
 
 
-def _pdf_slide_layout(pdf):
-    """Обережний підрахунок слайдів у PDF.
-
-    Формат 16:9 на сторінці — лише необхідний індикатор, не доказ,
-    що на сторінці саме один слайд. Окремі слайди, вставлені як
-    зображення у PDF-роздатку, можна порахувати, але результат
-    залишається оцінкою до підтвердження макета.
-    """
-    page_count = len(pdf)
-    if not page_count:
-        return {'count': None, 'actual': 'PDF порожній',
-                'status': 'Не перевірено', 'note': 'Немає сторінок.',
-                'ratio_ok': 0, 'total_panels': 0}
-    ratio_ok = 0
-    slides_found = 0
-    suspicious = []
-    for page_number, page in enumerate(pdf, 1):
-        w, h = page.rect.width, page.rect.height
-        if _ratio(w, h):
-            ratio_ok += 1
-        # Шукаємо окремі великі прямокутні зображення слайдів,
-        # напр. друк 2/4 слайдів на одному аркуші A4.
-        areas = []
-        for item in page.get_images(full=True):
-            try:
-                rects = page.get_image_rects(item[0])
-            except Exception:
+def _files(source: str, uploads):
+    entries, problems = [], []
+    if source == 'ZIP-архів':
+        if not uploads:
+            return [], []
+        content = uploads.getvalue()
+        if len(content) > MAX_ARCHIVE_BYTES:
+            return [], ['ZIP перевищує 110 МБ. Розділіть архів на частини.']
+        try:
+            with ZipFile(io.BytesIO(content)) as archive:
+                members = [i for i in archive.infolist() if not i.is_dir()]
+                if len(members) > 500:
+                    return [], ['У ZIP понад 500 об’єктів. Розділіть архів.']
+                for item in members:
+                    name = item.filename.replace('\\', '/')
+                    parts = name.split('/')
+                    if (name.startswith('/') or '..' in parts or
+                            any(x.startswith('._') or x == '__MACOSX' for x in parts)):
+                        continue
+                    if not name.lower().endswith(('.docx', '.pptx', '.pdf')):
+                        continue
+                    if item.file_size > MAX_FILE_BYTES or item.file_size <= 0:
+                        problems.append(f'{name}: розмір файлу некоректний або понад 15 МБ')
+                        continue
+                    if item.file_size > 1000 * max(item.compress_size, 1):
+                        problems.append(f'{name}: аномальний коефіцієнт стиснення — пропущено')
+                        continue
+                    if len(entries) >= MAX_FILES:
+                        problems.append('Ліміт: до 120 документів за пакет.')
+                        break
+                    entries.append((name, archive.read(item)))
+        except (BadZipFile, RuntimeError, ValueError) as exc:
+            problems.append(f'Не вдалося прочитати ZIP: {exc}')
+    else:
+        for f in (uploads or []):
+            if len(entries) >= MAX_FILES:
+                problems.append('Ліміт: до 120 документів за пакет.')
+                break
+            if f.size > MAX_FILE_BYTES:
+                problems.append(f'{f.name}: понад 15 МБ')
                 continue
-            for rect in rects:
-                if not rect.width or not rect.height:
-                    continue
-                area = rect.width * rect.height / max(w * h, 1)
-                aspect = rect.width / rect.height
-                if area >= 0.075 and abs(aspect - 16 / 9) <= 0.20:
-                    areas.append(rect)
-        # Прибрати дублікати того самого вбудованого зображення.
-        distinct = []
-        for r in sorted(areas, key=lambda x: x.width * x.height, reverse=True):
-            if all((r & q).get_area() / max(min(r.get_area(), q.get_area()), 1) < 0.60
-                   for q in distinct):
-                distinct.append(r)
-        n = len(distinct)
-        slides_found += n
-        if n > 1:
-            suspicious.append(f'стор. {page_number}: {n} зображення слайдів')
-        if not _ratio(w, h) and n == 0:
-            suspicious.append(f'стор. {page_number}: формат не 16:9, структуру слайдів не визначено')
-    if suspicious:
-        # Не подаємо приблизний підрахунок за доведений результат.
-        return {
-            'count': None,
-            'actual': (f'{page_count} сторінок PDF; знайдено {slides_found} '
-                       'зображень, схожих на слайди (неповний/орієнтовний підрахунок)'),
-            'status': 'Потрібна перевірка макета PDF',
-            'note': '; '.join(suspicious[:12]) + '. Кількість сторінок не дорівнює доведеній кількості слайдів.',
-            'ratio_ok': ratio_ok, 'total_panels': slides_found,
-        }
-    # Якщо PDF має повноекранні аркуші 16:9, немає ознак кількох
-    # слайдів на одній сторінці. Це підстави для умовного підрахунку.
-    if ratio_ok == page_count:
-        return {'count': page_count, 'actual': f'{page_count} сторінок PDF у форматі 16:9',
-                'status': 'Умовно: один слайд на сторінку',
-                'note': ('Формат усіх сторінок 16:9; вбудованих кількох слайдів '
-                         'на одному аркуші не виявлено. Це не гарантує, що кожна '
-                         'сторінка справді містить рівно один слайд.'),
-                'ratio_ok': ratio_ok, 'total_panels': slides_found}
-    return {'count': None, 'actual': f'{page_count} сторінок PDF',
-            'status': 'Потрібна перевірка макета PDF',
-            'note': 'Не всі сторінки мають формат 16:9. Не можна прирівнювати їх до слайдів.',
-            'ratio_ok': ratio_ok, 'total_panels': slides_found}
+            entries.append((f.name, f.getvalue()))
+    return entries, problems
 
 
-def _doc_text(doc):
-    texts = [p.text for p in doc.paragraphs]
+def _ratio_ok(width, height):
+    return bool(height) and abs(float(width) / float(height) - 16 / 9) <= .025
+
+
+def _pdf_slide_count(raw: bytes):
+    """Безпечно: 16:9 сторінки — кандидат на окремий слайд, не доказ.
+
+    Якщо є макет роздатку або неоднозначність, не робимо остаточний висновок.
+    """
+    with pymupdf.open(stream=raw, filetype='pdf') as pdf:
+        pages = len(pdf)
+        good = sum(_ratio_ok(p.rect.width, p.rect.height) for p in pdf)
+        if pages and good == pages:
+            # Макет 16:9 — типовий експорт PPTX, але можливий складний макет.
+            return pages, f'{pages} сторінок 16:9; припущення: 1 слайд/сторінку', 'Умовно'
+        return None, f'{pages} сторінок PDF, із них {good} у форматі 16:9', 'Макет не підтверджено'
+
+
+def _text_docx(doc):
+    lines = [p.text for p in doc.paragraphs]
     for table in doc.tables:
         for row in table.rows:
-            texts.extend(cell.text for cell in row.cells)
-    return '\n'.join(texts)
+            lines.extend(cell.text for cell in row.cells)
+    return '\n'.join(lines)
 
 
-def _fonts(doc):
-    """Перевірка визначених розмірів у звичайному тексті та таблицях."""
-    inspected = 0
-    bad = 0
-    examples = []
-    unknown = 0
-    paragraphs = list(doc.paragraphs)
+def _run_size(run, paragraph, doc):
+    for size in (run.font.size,
+                 run.style.font.size if run.style else None,
+                 paragraph.style.font.size if paragraph.style else None,
+                 doc.styles['Normal'].font.size if 'Normal' in doc.styles else None):
+        if size is not None:
+            return float(size.pt)
+    return None
+
+
+def _font_check(doc):
+    """Основний текст 14 пт; текст таблиць 12 або 14 пт за погодженим правилом.
+    Відхилення в оформленні таблиць не записуємо як помилку основного тексту.
+    """
+    bad, inspected, unknown = 0, 0, 0
+    for paragraph in doc.paragraphs:
+        for run in paragraph.runs:
+            if not run.text.strip():
+                continue
+            pt = _run_size(run, paragraph, doc)
+            if pt is None:
+                unknown += 1
+            else:
+                inspected += 1
+                if abs(pt - 14) > .1:
+                    bad += 1
     for table in doc.tables:
         for row in table.rows:
             for cell in row.cells:
-                paragraphs.extend(cell.paragraphs)
-    for p in paragraphs:
-        for run in p.runs:
-            if not run.text.strip():
-                continue
-            size = run.font.size
-            if size is None and run.style is not None:
-                size = run.style.font.size
-            if size is None and p.style is not None:
-                size = p.style.font.size
-            if size is None:
-                try:
-                    size = doc.styles['Normal'].font.size
-                except KeyError:
-                    pass
-            if size is None:
-                unknown += 1
-                continue
-            inspected += 1
-            if abs(size.pt - 14) > 0.1:
-                bad += 1
-                if len(examples) < 3:
-                    examples.append(f'{size.pt:g} пт («{run.text[:35]}»)')
-    return inspected, bad, unknown, examples
+                for paragraph in cell.paragraphs:
+                    for run in paragraph.runs:
+                        if not run.text.strip():
+                            continue
+                        pt = _run_size(run, paragraph, doc)
+                        if pt is None:
+                            unknown += 1
+                        else:
+                            inspected += 1
+                            if not (abs(pt - 12) <= .1 or abs(pt - 14) <= .1):
+                                bad += 1
+    if bad:
+        return f'Ні ({bad} відхил.)'
+    if unknown or not inspected:
+        return f'? ({unknown} не визначено)'
+    return 'Так'
 
 
-def _item(subject, grade, lesson, component, filename, criterion, requirement,
-          actual, shortage, status, detail=''):
-    return {
-        'Предмет': subject,
-        'Клас': grade,
-        'Урок': lesson,
-        'Компонент': COMPONENTS[component],
-        'Файл': filename,
-        'Критерій ТЗ': criterion,
-        'Вимога ТЗ': requirement,
-        'Фактично': actual,
-        'Не вистачає': shortage,
-        'Результат': status,
-        'Пояснення': detail,
-    }
-
-
-def _min_check(put, criterion, requirement, count, minimum, unit):
-    if count is None:
-        put(criterion, requirement, 'Не визначено', 'Не визначено',
-            'Не перевірено', f'Точну кількість {unit} не встановлено.')
-        return
-    gap = max(0, minimum - count)
-    def word(n):
-        if unit == 'слайдів':
-            return 'слайдів' if 11 <= n % 100 <= 14 or n % 10 == 0 or n % 10 >= 5 else ('слайд' if n % 10 == 1 else 'слайди')
-        if unit == 'сторінок':
-            return 'сторінок' if 11 <= n % 100 <= 14 or n % 10 == 0 or n % 10 >= 5 else ('сторінка' if n % 10 == 1 else 'сторінки')
-        return unit
-    put(criterion, requirement, f'{count} {word(count)}', f'{gap} {word(gap)}',
-        'Не відповідає' if gap else 'Відповідає',
-        f'Для автоматичного висновку взято нижню межу мінімального діапазону: {minimum}.')
-
-
-def _check_file(filename, raw, component, lesson, subject, grade):
-    ext = '.' + filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-    out = []
-
-    def put(name, requirement, actual, gap, status, explanation=''):
-        out.append(_item(subject, grade, lesson, component, filename, name,
-                         requirement, actual, gap, status, explanation))
-
-    allowed = {'teacher_guide': ('.docx',), 'worksheet': ('.docx',),
-               'presentation': ('.pdf', '.pptx')}[component]
-    put('Формат', ' або '.join(x.lstrip('.').upper() for x in allowed),
-        ext.lstrip('.').upper() or 'Невідомо', '—',
-        'Відповідає' if ext in allowed else 'Не відповідає')
-    text, count, slides_16_9, visual_slides = '', None, None, None
-    pdf_slides = None
+def _extract(filename, raw, component):
+    ext = PurePosixPath(filename).suffix.lower()
+    data = {'format': ext[1:].upper(), 'text': '', 'pages': None,
+            'slides': None, 'ratio': '?', 'font': '—', 'pdf_confidence': None}
     if ext == '.docx':
-        doc = Document(BytesIO(raw))
-        text = _doc_text(doc)
-        if component in ('teacher_guide', 'worksheet'):
-            checked, bad, unknown, examples = _fonts(doc)
-            if bad:
-                result = 'Не відповідає'
-            elif unknown or not checked:
-                result = 'Не перевірено повністю'
-            else:
-                result = 'Відповідає за перевіреними фрагментами'
-            put('Шрифт', '14 пт', f'{checked} перевірено; {bad} не 14 пт; '
-                f'{unknown} невизначено', f'{bad} відхилень', result,
-                '; '.join(examples) or 'Заголовки, колонтитули й тема Word можуть вимагати додаткової перевірки.')
-        try:
-            extent = count_document_extent(filename, raw, tz_count_extent)
-            count = extent.get('count')
-            if count is not None:
-                count = int(count)
-            if extent.get('note'):
-                put('Метод підрахунку', 'Достовірний обсяг',
-                    extent.get('method', '—'), '—', 'Примітка', str(extent['note']))
-        except Exception as exc:
-            put('Підрахунок сторінок', 'Встановити обсяг', 'Не встановлено', '—',
-                'Не перевірено', f'{type(exc).__name__}: {exc}')
+        doc = Document(io.BytesIO(raw))
+        data['text'] = _text_docx(doc)
+        data['font'] = _font_check(doc)
+        extinfo = count_document_extent(filename, raw, fallback_count_extent)
+        data['pages'] = extinfo.get('count')
+        if data['pages'] is not None:
+            data['pages'] = int(data['pages'])
     elif ext == '.pdf':
         with pymupdf.open(stream=raw, filetype='pdf') as pdf:
-            count = len(pdf)
-            text = '\n'.join(p.get_text('text') for p in pdf)
-            if component == 'presentation':
-                pdf_slides = _pdf_slide_layout(pdf)
-                # Сторінки PDF — не автоматично слайди.
-                count = pdf_slides['count']
-                slides_16_9 = pdf_slides['ratio_ok']
-                visual_slides = sum(bool(p.get_images(full=False) or p.get_drawings()) for p in pdf)
+            data['pages'] = len(pdf)
+            data['text'] = '\n'.join(page.get_text('text') for page in pdf)
+        if component == 'presentation':
+            n, info, conf = _pdf_slide_count(raw)
+            data.update(slides=n, ratio='16:9 (усі)' if n is not None else '?',
+                        pdf_confidence=conf, pdf_info=info)
     elif ext == '.pptx':
-        prs = Presentation(BytesIO(raw))
-        count = len(prs.slides)
-        text = '\n'.join(shape.text for slide in prs.slides for shape in slide.shapes
-                         if shape.has_text_frame)
-        slides_16_9 = count if _ratio(prs.slide_width, prs.slide_height) else 0
-        visual_slides = sum(any(
-            s.shape_type in (MSO_SHAPE_TYPE.PICTURE, MSO_SHAPE_TYPE.CHART,
-                             MSO_SHAPE_TYPE.GROUP, MSO_SHAPE_TYPE.FREEFORM)
-            or s.has_table or s.shape_type == MSO_SHAPE_TYPE.AUTO_SHAPE
-            for s in slide.shapes
-        ) for slide in prs.slides)
-
-    if component in ('teacher_guide', 'worksheet') and ext != '.docx':
-        put('Шрифт', '14 пт у Word', 'Файл не DOCX', '—', 'Не перевірено',
-            'Розмір шрифту треба перевіряти в оригінальному Word-файлі.')
-
-    if component == 'worksheet':
-        _min_check(put, 'Обсяг на урок', 'Мінімально 1–2 сторінки', count, 1, 'сторінок')
-    elif component == 'presentation':
-        if ext == '.pdf' and pdf_slides is not None:
-            if pdf_slides['count'] is None:
-                put('Кількість слайдів на урок', 'Мінімально 10–15 слайдів (поріг 10)',
-                    pdf_slides['actual'], 'Не визначено',
-                    'Потрібна перевірка макета PDF', pdf_slides['note'])
-            else:
-                _min_check(put, 'Кількість слайдів на урок',
-                           'Мінімально 10–15 слайдів (поріг 10)', count, 10, 'слайдів')
-                put('Метод підрахунку PDF-слайдів', 'Один слайд на сторінку',
-                    pdf_slides['actual'], '—', pdf_slides['status'], pdf_slides['note'])
-        else:
-            _min_check(put, 'Кількість слайдів на урок',
-                       'Мінімально 10–15 слайдів (поріг 10)', count, 10, 'слайдів')
-        if slides_16_9 is not None:
-            total_pages = len(pymupdf.open(stream=raw, filetype='pdf')) if ext == '.pdf' else count
-            bad_ratio = total_pages - slides_16_9
-            put('Співвідношення сторін', '16:9',
-                f'{slides_16_9} із {total_pages} слайдів/сторінок мають 16:9',
-                f'{bad_ratio} не 16:9', 'Відповідає' if bad_ratio == 0 and total_pages > 0 else 'Не відповідає')
-        else:
-            put('Співвідношення сторін', '16:9', 'Не визначено', '—', 'Не перевірено')
-        if visual_slides is not None:
-            visual_total = (len(pymupdf.open(stream=raw, filetype='pdf'))
-                            if ext == '.pdf' else count)
-            put('Візуалізація ключових моментів уроку', 'Наявна візуалізація ключових моментів',
-                f'Візуальні об’єкти виявлено на {visual_slides} із {visual_total} сторінок/слайдів',
-                '—', 'Потребує змістової перевірки',
-                'Кількість графічних елементів не підтверджує, що вони ілюструють саме ключові моменти уроку.')
-        put('Призначення', 'Підтримка синхронного заняття або відеоуроку',
-            'Не може бути встановлено лише з кількості слайдів', '—',
-            'Потребує змістової перевірки')
-    else:
-        put('Обсяг конспектів', 'Не менше 130–150 сторінок на чверть; виняток для малогодинних курсів',
-            f'{count} сторінок цього файлу' if count is not None else 'Не встановлено',
-            '—', 'Не перевірено (показник за чверть)',
-            'За домовленістю перевірку повного комплекту за чверть тимчасово вимкнено.')
-
-    if component in SIGNS:
-        found_elements = 0
-        for name, pattern in SIGNS[component]:
-            hits = list(re.finditer(pattern, text, flags=re.I))
-            found_elements += bool(hits)
-            example = (text[max(0, hits[0].start()-35):hits[0].end()+60].replace('\n', ' ').strip()
-                       if hits else '')
-            put('Зміст: ' + name, 'Наявність змістового елемента',
-                f'{len(hits)} текстових ознак', '—',
-                'Ознаку виявлено — перевірити зміст' if hits else 'Не підтверджено автоматично',
-                ('Фрагмент: ' + example) if hits else
-                'Відсутність збігу слів не доводить відсутності елемента; можливе інше формулювання або зображення.')
-        total_elements = len(SIGNS[component])
-        put('Підсумок змістових ознак',
-            f'Перевірити всі {total_elements} заявлених змістових елементів',
-            f'{found_elements} із {total_elements} мають текстові ознаки',
-            f'{total_elements - found_elements} елементів не підтверджено',
-            'Попередній підрахунок — не експертний висновок',
-            'Позитивний збіг слів не доводить повноту змісту; негативний — відсутність елемента.')
-        if component == 'teacher_guide':
-            put('Призначення', 'Методичне забезпечення роботи вчителя',
-                'Визначається за змістом конспекту', '—', 'Потребує змістової перевірки')
-        else:
-            put('Призначення', 'Самостійна робота учня/учениці',
-                'Визначається за змістом завдань', '—', 'Потребує змістової перевірки')
-    return out
+        prs = Presentation(io.BytesIO(raw))
+        data['slides'] = len(prs.slides)
+        data['ratio'] = 'Так' if _ratio_ok(prs.slide_width, prs.slide_height) else 'Ні'
+        data['text'] = '\n'.join(shape.text for s in prs.slides for shape in s.shapes
+                                 if getattr(shape, 'has_text_frame', False))
+    return data
 
 
-def _simple_summary(rows, entries, subject, grade):
-    """Один урок = один рядок. Супровідні PDF не рахуються новим компонентом."""
-    groups = defaultdict(list)
-    for r in rows:
-        groups[(r['Урок'], r['Файл'])].append(r)
-    by_lesson = defaultdict(lambda: {
-        'Предмет': subject, 'Клас': grade, 'Урок': None,
-        'Конспект DOCX': '—', 'Конспект PDF': '—',
-        'Презентація PDF': '—', 'Презентація PPTX': '—',
-        'Аркуш DOCX': '—', 'Аркуш PDF': '—',
-        'ТЗ: конспект': '—', 'ТЗ: аркуш': '—', 'ТЗ: презентація': '—',
-    })
-    c_cols = {
-        ('teacher_guide', '.docx'): 'Конспект DOCX',
-        ('teacher_guide', '.pdf'): 'Конспект PDF',
-        ('presentation', '.pdf'): 'Презентація PDF',
-        ('presentation', '.pptx'): 'Презентація PPTX',
-        ('worksheet', '.docx'): 'Аркуш DOCX',
-        ('worksheet', '.pdf'): 'Аркуш PDF',
+def _parse_gemini_response(response):
+    candidates = response.get('candidates') or []
+    if not candidates:
+        raise RuntimeError('Gemini не повернув відповідь.')
+    chunks = candidates[0].get('content', {}).get('parts', [])
+    content = '\n'.join(part.get('text', '') for part in chunks if isinstance(part, dict))
+    try:
+        return json.loads(content)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise RuntimeError('Gemini повернув некоректний JSON; оцінки відхилено.') from exc
+
+
+def _check_evidence(fulltext, quote):
+    # Допускаємо різницю пробілів, але не довільні перекази моделі.
+    norm = lambda x: re.sub(r'\s+', ' ', str(x or '')).strip().casefold()
+    q = norm(quote)
+    return len(q) >= 12 and q in norm(fulltext)
+
+
+def _gemini_evaluate(text, component, api_key, model):
+    """Жорсткий контракт: лише буквальні цитати з вхідного документа.
+
+    Кожен критерій має хоча б 1 доказовий фрагмент; багатотипність/рівні — 2.
+    Непідтверджений результат НЕ перетворюється на «Так».
+    """
+    names = CRITERIA[component]
+    # Не надсилаємо весь пакет одним запитом, щоб не змішувати уроки.
+    question = [dict(criterion=x, meaning=DEFINITIONS[x]) for x in names]
+    prompt = (
+        'Перевір ЛИШЕ наявність змістових елементів згідно з визначенням. '
+        'ЖОДНИХ припущень, додавання фактів або переказу замість цитат. '
+        'Для кожного критерію поверни item з полями criterion, present (boolean), '
+        'evidence (масив буквальних цитат підряд із тексту нижче). '
+        'Якщо не можеш підтвердити критерію дослівними цитатами, present=false і evidence=[]. '
+        'Для «Типи завдань» і «Рівні складності» надай не менше ДВОХ різних прикладів. '
+        'Заголовок сам по собі не є доказом реалізації змісту. '
+        'Не додавай інших критеріїв. Поверни тільки JSON об’єкт {"items":[...]}.'
+        '\nКРИТЕРІЇ:\n' + json.dumps(question, ensure_ascii=False) +
+        '\nТЕКСТ ДОКУМЕНТА:\n' + text[:70000]
+    )
+    body = {
+        'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
+        'generationConfig': {'temperature': 0, 'responseMimeType': 'application/json'},
     }
-    types_by_lesson = defaultdict(lambda: defaultdict(list))
-    for f, component, lesson in entries:
-        types_by_lesson[lesson][component].append(f.name)
-        by_lesson[lesson]['Урок'] = lesson
-    for (lesson, filename), checks in groups.items():
-        if filename == '—':
+    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
+    with httpx.Client(timeout=90.0) as client:
+        res = client.post(url, params={'key': api_key}, json=body)
+    if res.status_code >= 400:
+        raise RuntimeError(f'Gemini HTTP {res.status_code}; перевірка змісту не завершена.')
+    parsed = _parse_gemini_response(res.json())
+    incoming = parsed.get('items') if isinstance(parsed, dict) else None
+    if not isinstance(incoming, list):
+        raise RuntimeError('Gemini повернув неочікувану структуру; результат відхилено.')
+    result = {name: '?' for name in names}
+    for item in incoming:
+        if not isinstance(item, dict):
             continue
-        component = next((c for f, c, ln in entries if f.name == filename and ln == lesson), None)
-        if component is None:
+        name = item.get('criterion')
+        if name not in result or item.get('present') is not True:
             continue
-        ext = '.' + filename.rsplit('.', 1)[-1].lower()
-        col = c_cols.get((component, ext))
-        if not col:
+        evidence = item.get('evidence')
+        if not isinstance(evidence, list):
             continue
-        count_row = next((r for r in checks if r['Критерій ТЗ'] in
-                          ('Кількість слайдів на урок', 'Обсяг на урок', 'Обсяг конспектів')), None)
-        if count_row:
-            actual = count_row['Фактично']
-            # Для конспекту показуємо лише фактичну кількість сторінок.
-            if component == 'teacher_guide':
-                import re as _re
-                found = _re.search(r'(\d+) сторін', str(actual))
-                actual = found.group(1) if found else 'н/в'
-            elif component == 'presentation' and ext == '.pdf' and                     count_row['Результат'] == 'Потрібна перевірка макета PDF':
-                actual = '? (PDF-макет)'
-            else:
-                import re as _re
-                found = _re.search(r'^(\d+)', str(actual))
-                actual = found.group(1) if found else 'н/в'
+        min_examples = 2 if name in ('Типи завдань', 'Рівні складності') else 1
+        quotes = [x for x in evidence if isinstance(x, str) and _check_evidence(text, x)]
+        if len(set(quotes)) >= min_examples:
+            result[name] = 'Так*'
+    return result
+
+
+@st.cache_data(show_spinner=False, max_entries=500)
+def _cached_extract(name, raw, component):
+    return _extract(name, raw, component)
+
+
+@st.cache_data(show_spinner=False, max_entries=500)
+def _cached_ai(text, component, api_key, model):
+    return _gemini_evaluate(text, component, api_key, model)
+
+
+def _base_row(subject, grade, lesson):
+    return {'Предмет': subject, 'Клас': grade, 'Урок': lesson}
+
+
+def _apply_result(row, component, actual, content):
+    if component == 'teacher':
+        row['Формат'] = 'Так' if actual['format'] == 'DOCX' else 'Ні'
+        row['Шрифт 14 пт'] = actual['font'] if actual['format'] == 'DOCX' else '?'
+        for k in CRITERIA['teacher']:
+            row[k] = content.get(k, '?')
+    elif component == 'worksheet':
+        row['Формат'] = 'Так' if actual['format'] == 'DOCX' else 'Ні'
+        pages = actual['pages']
+        row['Обсяг'] = f'{pages} стор. ✓' if pages is not None and pages >= MIN_WORKSHEET_PAGES else (
+            f'{pages} стор. (−{MIN_WORKSHEET_PAGES - pages})' if pages is not None else '?')
+        row['Шрифт 14 пт'] = actual['font'] if actual['format'] == 'DOCX' else '?'
+        for original, short in [('Типи завдань', 'Типи завдань'), ('Рівні складності', 'Рівні складності'),
+                                ('Поля для відповідей', 'Поля відповідей'), ('Рефлексія', 'Рефлексія'),
+                                ('Глосарій', 'Глосарій'), ('Самостійна робота учнівства', 'Призначення')]:
+            row[short] = content.get(original, '?')
+    else:
+        row['Формат'] = 'Так' if actual['format'] in ('PDF', 'PPTX') else 'Ні'
+        slides = actual['slides']
+        if slides is None:
+            row['Слайди (мін. 10)'] = '? (макет PDF)'
+        elif slides >= MIN_SLIDES:
+            row['Слайди (мін. 10)'] = f'{slides} ✓' + ('*' if actual['format'] == 'PDF' else '')
         else:
-            actual = 'н/в'
-        current = by_lesson[lesson][col]
-        by_lesson[lesson][col] = str(actual) if current == '—' else str(current) + ' / ' + str(actual)
-
-    for lesson, row in by_lesson.items():
-        for comp, field in [('teacher_guide', 'ТЗ: конспект'),
-                            ('worksheet', 'ТЗ: аркуш'),
-                            ('presentation', 'ТЗ: презентація')]:
-            # За наявності DOCX і PDF одного матеріалу зміст/формат оцінюємо за DOCX.
-            # Для презентації пріоритет PPTX, PDF використовується як додаткова версія.
-            names = types_by_lesson[lesson][comp]
-            if not names:
-                row[field] = 'НЕМАЄ ФАЙЛУ'
-                continue
-            primary_ext = '.pptx' if comp == 'presentation' else '.docx'
-            primary = next((n for n in names if n.lower().endswith(primary_ext)), names[0])
-            checks = groups.get((lesson, primary), [])
-            notes = []
-            fmt = next((r for r in checks if r['Критерій ТЗ'] == 'Формат'), None)
-            if fmt and fmt['Результат'] == 'Не відповідає':
-                notes.append('неправильний формат')
-            font = next((r for r in checks if r['Критерій ТЗ'] == 'Шрифт'), None)
-            if font and font['Результат'] == 'Не відповідає':
-                notes.append('шрифт: відхилення')
-            elif font and font['Результат'].startswith('Не перевірено'):
-                notes.append('шрифт: ?')
-            volume_key = 'Кількість слайдів на урок' if comp == 'presentation' else 'Обсяг на урок'
-            volume = next((r for r in checks if r['Критерій ТЗ'] == volume_key), None)
-            if volume:
-                if volume['Результат'] == 'Не відповідає':
-                    notes.append('бракує ' + str(volume['Не вистачає']))
-                elif volume['Результат'] != 'Відповідає':
-                    notes.append('обсяг: ?')
-            if comp == 'presentation':
-                ratio = next((r for r in checks if r['Критерій ТЗ'] == 'Співвідношення сторін'), None)
-                if ratio and ratio['Результат'] == 'Не відповідає':
-                    notes.append('не 16:9')
-                elif ratio and ratio['Результат'] != 'Відповідає':
-                    notes.append('16:9: ?')
-                # Візуалізація і призначення не доводяться кількісно.
-                notes.append('зміст: перевірити')
-            else:
-                content = next((r for r in checks if r['Критерій ТЗ'] == 'Підсумок змістових ознак'), None)
-                if content:
-                    import re as _re
-                    match = _re.search(r'(\d+) із (\d+)', content['Фактично'])
-                    if match:
-                        notes.append(f'зміст: {match.group(1)}/{match.group(2)}*')
-                notes.append('зміст: перевірити')
-            row[field] = '; '.join(notes) if notes else 'Відповідає'
-    return [by_lesson[k] for k in sorted(by_lesson)]
+            row['Слайди (мін. 10)'] = f'{slides} (−{MIN_SLIDES - slides})' + ('*' if actual['format'] == 'PDF' else '')
+        row['16:9'] = actual['ratio']
+        # Лише текст слайдів не підтверджує зміст ілюстрацій.
+        # До окремої візуальної перевірки зберігаємо невизначений статус.
+        row['Візуалізація ключових моментів'] = '? (потрібен аналіз слайдів)'
+        row['Підтримка заняття / відеоуроку'] = content.get('Підтримка заняття / відеоуроку', '?')
 
 
-def _csv_bytes(rows):
-    stream = StringIO()
-    writer = csv.DictWriter(stream, fieldnames=list(rows[0]), delimiter=';', extrasaction='ignore')
-    writer.writeheader()
-    writer.writerows(rows)
-    return stream.getvalue().encode('utf-8-sig')
-
-
-def _style_cells(val):
-    x = str(val)
-    if 'НЕМАЄ' in x or 'бракує ' in x or 'неправильний формат' in x or 'не 16:9' in x or 'відхилення' in x:
-        return 'background-color: #f3aaaa; color: #202020'
-    if '?' in x or 'перевірити' in x or 'зміст:' in x:
-        return 'background-color: #fff0c9; color: #202020'
-    if x not in ('—', 'н/в', ''):
-        return 'background-color: #b7d7aa; color: #202020'
+def _fmt_color(v):
+    s = str(v)
+    if s == 'Ні' or re.search(r'\(−\d+\)', s) or 'відхил.' in s:
+        return 'background-color:#efb2b2;color:#222'
+    if s == '?' or s.startswith('?') or s.endswith('*') or s == '—':
+        return 'background-color:#fff0cb;color:#222'
+    if s == 'Так' or '✓' in s:
+        return 'background-color:#b9d9af;color:#222'
     return ''
+
+
+def _xlsx_bytes(tables, notes):
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        for sheet, rows in tables.items():
+            df = pd.DataFrame(rows)
+            df.to_excel(writer, sheet_name=sheet, index=False)
+            ws = writer.sheets[sheet]
+            ws.freeze_panes = 'D2'
+            ws.auto_filter.ref = ws.dimensions
+            from openpyxl.styles import PatternFill, Font, Alignment
+            for cell in ws[1]:
+                cell.font = Font(bold=True)
+                cell.fill = PatternFill('solid', fgColor='DCE6F1')
+            for col in ws.columns:
+                letter = col[0].column_letter
+                ws.column_dimensions[letter].width = min(42, max(13, max(len(str(c.value or '')) for c in col[:60]) + 2))
+            for row in ws.iter_rows(min_row=2):
+                for cell in row:
+                    s = str(cell.value or '')
+                    if s == 'Ні' or re.search(r'\(−\d+\)', s) or 'відхил.' in s:
+                        cell.fill = PatternFill('solid', fgColor='F2A6A6')
+                    elif s.startswith('?') or s.endswith('*') or s == '—':
+                        cell.fill = PatternFill('solid', fgColor='FFF1C8')
+                    elif s == 'Так' or '✓' in s:
+                        cell.fill = PatternFill('solid', fgColor='B7D9AE')
+                    cell.alignment = Alignment(vertical='center', wrap_text=True)
+        pd.DataFrame({'Примітки': notes or ['Немає']}).to_excel(writer, sheet_name='Примітки', index=False)
+    return output.getvalue()
 
 
 def render_tot_tz_review():
     st.title('Перевірка ТЗ для ТОТ')
-    st.caption('Пункт 3.2 · Один урок = один рядок · Нижній мінімум: 10 слайдів і 1 сторінка аркуша')
+    st.caption('Пункт 3.2 · завантаження папками або ZIP · три таблиці · один рядок на урок')
+    st.warning('Для змістової перевірки текст файлів передається до Gemini API. Не завантажуйте матеріали без дозволу на таке передавання.')
     subject = st.text_input('Навчальний предмет', key='tot_subject')
     grade = st.selectbox('Клас', list(range(5, 13)), key='tot_grade')
-    uploads = st.file_uploader('Завантажте конспекти, робочі аркуші та презентації',
-                               type=['docx', 'pdf', 'pptx'], accept_multiple_files=True,
-                               key='tot_uploads')
-    entries = []
-    for f in uploads or []:
-        digest = hashlib.sha256(f.name.encode('utf-8') + f.getvalue()).hexdigest()[:16]
-        default = _identify(f.name)
-        left, right = st.columns([3, 1])
-        with left:
-            component = st.selectbox(f.name, list(COMPONENTS),
-                                     format_func=lambda x: COMPONENTS[x],
-                                     index=list(COMPONENTS).index(default), key='tot_component_' + digest)
-        with right:
-            lesson = st.number_input('Урок — ' + f.name, min_value=1, max_value=999,
-                                     value=1, step=1, key='tot_lesson_' + digest)
-        entries.append((f, component, int(lesson)))
-    if st.button('Перевірити відповідність ТЗ', disabled=not entries,
-                 type='primary', key='tot_run'):
-        rows, errors = [], []
-        for f, component, lesson in entries:
+    mode = st.radio('Завантаження матеріалів', ['Папка', 'ZIP-архів'], horizontal=True, key='tot_source')
+    if mode == 'Папка':
+        uploads = st.file_uploader('Вибери папку з підпапками «Урок 1», «Урок 2»…',
+                                   type=['docx', 'pdf', 'pptx'],
+                                   accept_multiple_files='directory', key='tot_folder')
+    else:
+        uploads = st.file_uploader('Вибери ZIP із підпапками «Урок 1», «Урок 2»…',
+                                   type=['zip'], key='tot_zip')
+    files, issues = _files(mode, uploads)
+    recognized, problems = [], list(issues)
+    for filename, raw in files:
+        lesson = _lesson(filename)
+        component = _component(filename)
+        if lesson is None or component is None:
+            problems.append(f'{filename}: не встановлено номер уроку або компонент; пропущено')
+            continue
+        recognized.append((filename, raw, lesson, component))
+    st.caption(f'Знайдено файлів: {len(files)}; розпізнано: {len(recognized)}; зауважень: {len(problems)}')
+    for note in problems[:15]:
+        st.warning(note)
+
+    ai_key = st.secrets.get('GEMINI_API_KEY', '')
+    ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
+    st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
+               'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
+    if st.button('Перевірити весь пакет', type='primary', disabled=not recognized or not subject.strip(),
+                 key='tot_run_bulk'):
+        # Перший етап: фактичні параметри кожного файлу, включно з PDF-копіями.
+        grouped = defaultdict(lambda: defaultdict(list))
+        notes = list(problems)
+        progress = st.progress(0)
+        for i, (name, raw, lesson, component) in enumerate(recognized, 1):
             try:
-                rows.extend(_check_file(f.name, f.getvalue(), component,
-                                        lesson, subject.strip(), grade))
+                parsed = _cached_extract(name, raw, component)
+                grouped[lesson][component].append((name, parsed))
             except Exception as exc:
-                errors.append(f'{f.name}: {type(exc).__name__}: {exc}')
-        summary = _simple_summary(rows, entries, subject.strip(), grade)
-        st.session_state['tot_simple_result'] = (summary, errors)
-    saved = st.session_state.get('tot_simple_result')
+                notes.append(f'{name}: не вдалося перевірити файл — {type(exc).__name__}: {exc}')
+            progress.progress(i / len(recognized), text=f'Опрацьовано {i}/{len(recognized)} файлів')
+        # Вибираємо для кожного компонента оригінал DOCX/PPTX, а PDF як резерв.
+        tables = {'Конспект': [], 'Робочий аркуш': [], 'Презентація': []}
+        for lesson in sorted(grouped):
+            for comp, title in [('teacher', 'Конспект'), ('worksheet', 'Робочий аркуш'),
+                                ('presentation', 'Презентація')]:
+                row = _base_row(subject.strip(), grade, lesson)
+                options = grouped[lesson].get(comp, [])
+                if not options:
+                    row['Формат'] = 'Немає'
+                    tables[title].append(row)
+                    continue
+                favorite = '.pptx' if comp == 'presentation' else '.docx'
+                name, selected = next(((n, r) for n, r in options if n.lower().endswith(favorite)), options[0])
+                row['Файл'] = PurePosixPath(name).name
+                content = {key: '?' for key in CRITERIA[comp]}
+                if ai_key and selected['text'].strip():
+                    try:
+                        content = _cached_ai(selected['text'], comp, ai_key, ai_model)
+                    except Exception as exc:
+                        notes.append(f'{name}: змістова перевірка Gemini не виконана: {exc}')
+                elif not ai_key:
+                    notes.append('GEMINI_API_KEY не налаштовано: зміст позначено «?».')
+                else:
+                    notes.append(f'{name}: немає тексту для доказової перевірки змісту.')
+                _apply_result(row, comp, selected, content)
+                tables[title].append(row)
+        progress.empty()
+        st.session_state['tot_bulk_result'] = (tables, notes)
+    saved = st.session_state.get('tot_bulk_result')
     if not saved:
         return
-    summary, errors = saved
-    for error in errors:
-        st.error(error)
-    if not summary:
-        st.warning('Немає даних для таблиці.')
-        return
-    st.subheader('Зведена таблиця за уроками')
-    st.caption('Зелене — числовий параметр відповідає ТЗ; червоне — порушення; '
-               'жовте — змістова вимога потребує підтвердження. * — знайдені лише текстові ознаки.')
-    df = pd.DataFrame(summary)
-    styled = df.style.map(_style_cells, subset=list(df.columns[3:]))
-    st.dataframe(styled, use_container_width=True, hide_index=True, height=min(600, 85 + len(df) * 38))
-    st.download_button('Завантажити просту таблицю (CSV)',
-                       data=_csv_bytes(summary), file_name='tot_tz_simple.csv',
-                       mime='text/csv', key='tot_download_simple')
+    tables, notes = saved
+    st.caption('Позначення: Так — перевірено; Ні — порушення; ? — не підтверджено; '
+               'Так* — ШІ знайшов дослівні докази, потрібне рішення фахівця. '
+               'PDF зі сторінками 16:9: кількість слайдів умовна, позначена *.')
+    for name, rows in tables.items():
+        st.subheader(name)
+        if rows:
+            df = pd.DataFrame(rows)
+            st.dataframe(df.style.map(_fmt_color), hide_index=True, use_container_width=True,
+                         height=min(510, 90 + 37 * len(df)))
+    st.download_button('Завантажити три таблиці Excel',
+                       data=_xlsx_bytes(tables, notes), file_name='perevirka_TZ_TOT.xlsx',
+                       mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                       key='tot_download_xlsx')
+    with st.expander(f'Технічні примітки ({len(notes)})'):
+        for message in dict.fromkeys(notes):
+            st.write(message)
