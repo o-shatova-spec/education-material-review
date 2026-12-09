@@ -65,6 +65,78 @@ def _ratio(w, h):
     return bool(h) and abs(float(w) / float(h) - 16 / 9) <= 0.025
 
 
+def _pdf_slide_layout(pdf):
+    """Обережний підрахунок слайдів у PDF.
+
+    Формат 16:9 на сторінці — лише необхідний індикатор, не доказ,
+    що на сторінці саме один слайд. Окремі слайди, вставлені як
+    зображення у PDF-роздатку, можна порахувати, але результат
+    залишається оцінкою до підтвердження макета.
+    """
+    page_count = len(pdf)
+    if not page_count:
+        return {'count': None, 'actual': 'PDF порожній',
+                'status': 'Не перевірено', 'note': 'Немає сторінок.',
+                'ratio_ok': 0, 'total_panels': 0}
+    ratio_ok = 0
+    slides_found = 0
+    suspicious = []
+    for page_number, page in enumerate(pdf, 1):
+        w, h = page.rect.width, page.rect.height
+        if _ratio(w, h):
+            ratio_ok += 1
+        # Шукаємо окремі великі прямокутні зображення слайдів,
+        # напр. друк 2/4 слайдів на одному аркуші A4.
+        areas = []
+        for item in page.get_images(full=True):
+            try:
+                rects = page.get_image_rects(item[0])
+            except Exception:
+                continue
+            for rect in rects:
+                if not rect.width or not rect.height:
+                    continue
+                area = rect.width * rect.height / max(w * h, 1)
+                aspect = rect.width / rect.height
+                if area >= 0.075 and abs(aspect - 16 / 9) <= 0.20:
+                    areas.append(rect)
+        # Прибрати дублікати того самого вбудованого зображення.
+        distinct = []
+        for r in sorted(areas, key=lambda x: x.width * x.height, reverse=True):
+            if all((r & q).get_area() / max(min(r.get_area(), q.get_area()), 1) < 0.60
+                   for q in distinct):
+                distinct.append(r)
+        n = len(distinct)
+        slides_found += n
+        if n > 1:
+            suspicious.append(f'стор. {page_number}: {n} зображення слайдів')
+        if not _ratio(w, h) and n == 0:
+            suspicious.append(f'стор. {page_number}: формат не 16:9, структуру слайдів не визначено')
+    if suspicious:
+        # Не подаємо приблизний підрахунок за доведений результат.
+        return {
+            'count': None,
+            'actual': (f'{page_count} сторінок PDF; знайдено {slides_found} '
+                       'зображень, схожих на слайди (неповний/орієнтовний підрахунок)'),
+            'status': 'Потрібна перевірка макета PDF',
+            'note': '; '.join(suspicious[:12]) + '. Кількість сторінок не дорівнює доведеній кількості слайдів.',
+            'ratio_ok': ratio_ok, 'total_panels': slides_found,
+        }
+    # Якщо PDF має повноекранні аркуші 16:9, немає ознак кількох
+    # слайдів на одній сторінці. Це підстави для умовного підрахунку.
+    if ratio_ok == page_count:
+        return {'count': page_count, 'actual': f'{page_count} сторінок PDF у форматі 16:9',
+                'status': 'Умовно: один слайд на сторінку',
+                'note': ('Формат усіх сторінок 16:9; вбудованих кількох слайдів '
+                         'на одному аркуші не виявлено. Це не гарантує, що кожна '
+                         'сторінка справді містить рівно один слайд.'),
+                'ratio_ok': ratio_ok, 'total_panels': slides_found}
+    return {'count': None, 'actual': f'{page_count} сторінок PDF',
+            'status': 'Потрібна перевірка макета PDF',
+            'note': 'Не всі сторінки мають формат 16:9. Не можна прирівнювати їх до слайдів.',
+            'ratio_ok': ratio_ok, 'total_panels': slides_found}
+
+
 def _doc_text(doc):
     texts = [p.text for p in doc.paragraphs]
     for table in doc.tables:
@@ -132,9 +204,15 @@ def _min_check(put, criterion, requirement, count, minimum, unit):
             'Не перевірено', f'Точну кількість {unit} не встановлено.')
         return
     gap = max(0, minimum - count)
-    put(criterion, requirement, f'{count} {unit}', f'{gap} {unit}',
+    def word(n):
+        if unit == 'слайдів':
+            return 'слайдів' if 11 <= n % 100 <= 14 or n % 10 == 0 or n % 10 >= 5 else ('слайд' if n % 10 == 1 else 'слайди')
+        if unit == 'сторінок':
+            return 'сторінок' if 11 <= n % 100 <= 14 or n % 10 == 0 or n % 10 >= 5 else ('сторінка' if n % 10 == 1 else 'сторінки')
+        return unit
+    put(criterion, requirement, f'{count} {word(count)}', f'{gap} {word(gap)}',
         'Не відповідає' if gap else 'Відповідає',
-        f'Для автоматичного висновку взято верхнє значення мінімального діапазону: {minimum}.')
+        f'Для автоматичного висновку взято нижню межу мінімального діапазону: {minimum}.')
 
 
 def _check_file(filename, raw, component, lesson, subject, grade):
@@ -151,6 +229,7 @@ def _check_file(filename, raw, component, lesson, subject, grade):
         ext.lstrip('.').upper() or 'Невідомо', '—',
         'Відповідає' if ext in allowed else 'Не відповідає')
     text, count, slides_16_9, visual_slides = '', None, None, None
+    pdf_slides = None
     if ext == '.docx':
         doc = Document(BytesIO(raw))
         text = _doc_text(doc)
@@ -181,8 +260,10 @@ def _check_file(filename, raw, component, lesson, subject, grade):
             count = len(pdf)
             text = '\n'.join(p.get_text('text') for p in pdf)
             if component == 'presentation':
-                slides_16_9 = sum(_ratio(p.rect.width, p.rect.height) for p in pdf)
-                # Ознаки: вбудовані зображення або векторні рисунки.
+                pdf_slides = _pdf_slide_layout(pdf)
+                # Сторінки PDF — не автоматично слайди.
+                count = pdf_slides['count']
+                slides_16_9 = pdf_slides['ratio_ok']
                 visual_slides = sum(bool(p.get_images(full=False) or p.get_drawings()) for p in pdf)
     elif ext == '.pptx':
         prs = Presentation(BytesIO(raw))
@@ -202,23 +283,34 @@ def _check_file(filename, raw, component, lesson, subject, grade):
             'Розмір шрифту треба перевіряти в оригінальному Word-файлі.')
 
     if component == 'worksheet':
-        _min_check(put, 'Обсяг на урок', 'Мінімально 1–2 сторінки', count, 2, 'сторінок')
+        _min_check(put, 'Обсяг на урок', 'Мінімально 1–2 сторінки', count, 1, 'сторінок')
     elif component == 'presentation':
-        _min_check(put, 'Кількість слайдів на урок', 'Мінімально 10–15 слайдів', count, 15, 'слайдів')
-        if ext == '.pdf':
-            put('Тлумачення PDF як презентації', 'PDF презентації',
-                f'{count} сторінок PDF', '—', 'Умовно',
-                'Для підрахунку прийнято 1 сторінка PDF = 1 слайд. Підтвердити, що це експорт презентації.')
-        if slides_16_9 is not None and count is not None:
-            bad_ratio = count - slides_16_9
+        if ext == '.pdf' and pdf_slides is not None:
+            if pdf_slides['count'] is None:
+                put('Кількість слайдів на урок', 'Мінімально 10–15 слайдів (поріг 10)',
+                    pdf_slides['actual'], 'Не визначено',
+                    'Потрібна перевірка макета PDF', pdf_slides['note'])
+            else:
+                _min_check(put, 'Кількість слайдів на урок',
+                           'Мінімально 10–15 слайдів (поріг 10)', count, 10, 'слайдів')
+                put('Метод підрахунку PDF-слайдів', 'Один слайд на сторінку',
+                    pdf_slides['actual'], '—', pdf_slides['status'], pdf_slides['note'])
+        else:
+            _min_check(put, 'Кількість слайдів на урок',
+                       'Мінімально 10–15 слайдів (поріг 10)', count, 10, 'слайдів')
+        if slides_16_9 is not None:
+            total_pages = len(pymupdf.open(stream=raw, filetype='pdf')) if ext == '.pdf' else count
+            bad_ratio = total_pages - slides_16_9
             put('Співвідношення сторін', '16:9',
-                f'{slides_16_9} із {count} слайдів/сторінок мають 16:9',
-                f'{bad_ratio} не 16:9', 'Відповідає' if bad_ratio == 0 and count > 0 else 'Не відповідає')
+                f'{slides_16_9} із {total_pages} слайдів/сторінок мають 16:9',
+                f'{bad_ratio} не 16:9', 'Відповідає' if bad_ratio == 0 and total_pages > 0 else 'Не відповідає')
         else:
             put('Співвідношення сторін', '16:9', 'Не визначено', '—', 'Не перевірено')
-        if visual_slides is not None and count is not None:
+        if visual_slides is not None:
+            visual_total = (len(pymupdf.open(stream=raw, filetype='pdf'))
+                            if ext == '.pdf' else count)
             put('Візуалізація ключових моментів уроку', 'Наявна візуалізація ключових моментів',
-                f'Візуальні об’єкти виявлено на {visual_slides} із {count} слайдів',
+                f'Візуальні об’єкти виявлено на {visual_slides} із {visual_total} сторінок/слайдів',
                 '—', 'Потребує змістової перевірки',
                 'Кількість графічних елементів не підтверджує, що вони ілюструють саме ключові моменти уроку.')
         put('Призначення', 'Підтримка синхронного заняття або відеоуроку',
