@@ -304,6 +304,10 @@ class GeminiTransientError(RuntimeError):
     """Temporary Gemini/network failure. Leave this component pending for a later run."""
 
 
+class SlideRenderingError(RuntimeError):
+    """Slide conversion failed; do not mark the presentation as compliant or noncompliant."""
+
+
 
 def _parse_gemini_response(response):
     candidates = response.get('candidates') or []
@@ -491,6 +495,13 @@ def _external_json_fallback(parts, expected):
     дослівно з оригінальним документом у _gemini_evaluate.
     """
     st.session_state.pop('_tot_external_last_error', None)
+    # OpenRouter free-model daily quota is account-wide, not per model.
+    # Once it returns free-models-per-day, stop all calls for this session.
+    if st.session_state.get('_tot_openrouter_daily_exhausted'):
+        st.session_state['_tot_external_last_error'] = (
+            'OpenRouter: денний ліміт безкоштовних запитів вичерпано; ' 
+            'повторні виклики цього запуску не виконуються.')
+        return None
     enabled = st.secrets.get('OPENROUTER_ENABLED', False)
     if isinstance(enabled, str):
         enabled = enabled.strip().lower() in ('true', '1', 'yes', 'on')
@@ -613,6 +624,8 @@ def _external_json_fallback(parts, expected):
     try:
         with httpx.Client(timeout=httpx.Timeout(connect=12, read=90, write=30, pool=10)) as client:
             for candidate in selected:
+                if st.session_state.get('_tot_openrouter_daily_exhausted'):
+                    break
                 flint = candidate.startswith('recursive/flint-')
                 request_body = {
                     'model': candidate,
@@ -651,6 +664,13 @@ def _external_json_fallback(parts, expected):
                             if 'response_format' in description.lower() or 'json_object' in description.lower():
                                 request_body.pop('response_format', None)
                                 continue
+                        if response.status_code == 429 and re.search(
+                            r'free.models.per.day|requests.per.day|daily.*limit', description, re.I
+                        ):
+                            st.session_state['_tot_openrouter_daily_exhausted'] = True
+                            errors.append('OpenRouter: HTTP 429 — денний ліміт безкоштовних моделей ' 
+                                          'вичерпано; нових запитів у цьому запуску не буде.')
+                            break
                         errors.append(f'{candidate}: HTTP {response.status_code} {description}')
                         break
                     try:
@@ -1231,6 +1251,9 @@ def _diagnose_model(model, api_key):
 def render_tot_tz_review():
     st.title('Перевірка ТЗ для ТОТ')
     if st.secrets.get('OPENROUTER_ENABLED', False):
+        if st.session_state.get('_tot_openrouter_daily_exhausted'):
+            st.warning('OpenRouter: вичерпано денний ліміт безкоштовних моделей. ' 
+                       'Повторні API-запити у поточній сесії вимкнено; локальна перевірка працює.')
         st.caption('Резервний провайдер OpenRouter увімкнено: викликається тільки після недоступності Google AI.')
     else:
         st.caption('Резервний провайдер вимкнено. Матеріали передаються лише до Google AI.')
