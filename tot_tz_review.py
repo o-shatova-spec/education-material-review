@@ -43,7 +43,7 @@ MIN_WORKSHEET_PAGES = 1
 CHECKPOINT_VERSION = 3
 LESSONS_PER_CLICK = 1000  # Усі уроки за запуск; контрольні точки після компонентів
 BACKUP_MODEL_DEFAULT = 'gemini-3.5-flash-lite'
-THIRD_MODEL_DEFAULT = 'gemini-2.5-flash-lite'
+THIRD_MODEL_DEFAULT = 'gemini-3.8-flash'  # Доступна третя модель; безкоштовний ліміт проєкту 5 RPM / 20 RPD
 
 CRITERIA = {
     'teacher': [
@@ -490,7 +490,11 @@ def _gemini_json(parts, api_key, model, expected=None):
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
     backup = str(st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)).strip()
+    # Навіть якщо старе значення залишилося в Secrets, недоступну модель не викликаємо.
     third = str(st.secrets.get('GEMINI_THIRD_MODEL', THIRD_MODEL_DEFAULT)).strip()
+    # Не викликаємо застарілу модель, навіть якщо вона лишилася в Secrets.
+    if third in ('gemini-2.5-flash-lite', 'gemini-2.5-flash'):
+        third = THIRD_MODEL_DEFAULT
     # Порядок моделей не змінює ключ контрольної точки й критерії ТЗ.
     # Кожен запит надсилаємо щонайбільше раз на модель; успішну відповідь кешуємо.
     prefer_backup = st.session_state.get('tot_prefer_backup', True)
@@ -532,6 +536,11 @@ def _gemini_json(parts, api_key, model, expected=None):
                 blocked[candidate_model] = time.time() + cooldown
                 tried.append(f'{candidate_model}: HTTP {status}' +
                              (f' ({message[:170]})' if message else ''))
+                continue
+            if status == 404:
+                # Модель недоступна для цього проєкту. Не зупиняємо пакет.
+                blocked[candidate_model] = float('inf')
+                tried.append(f'{candidate_model}: HTTP 404 — модель недоступна; пропущено')
                 continue
             if status >= 400:
                 try:
@@ -896,12 +905,14 @@ def render_tot_tz_review():
     ai_key = st.secrets.get('GEMINI_API_KEY', '')
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
     backup_model = st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)
-    third_model = st.secrets.get('GEMINI_THIRD_MODEL', THIRD_MODEL_DEFAULT)
+    third_model = str(st.secrets.get('GEMINI_THIRD_MODEL', THIRD_MODEL_DEFAULT)).strip()
+    if third_model in ('gemini-2.5-flash-lite', 'gemini-2.5-flash'):
+        third_model = THIRD_MODEL_DEFAULT
     st.caption(f'Основна: {ai_model}; резервна: {backup_model}; третя: {third_model}. '
-               'За 429/503 пробуємо наступну модель один раз, без повторів.')
+               'За 429/503 переходимо до наступної моделі, без повторів; 404 пропускаємо.')
     st.checkbox('Спочатку використовувати Gemini 3.5 Flash Lite',
                 value=True, key='tot_prefer_backup',
-                help='Доцільно, коли основна Gemini 3.1 Flash Lite вичерпала квоту. Обидві моделі перевіряють за однаковим ТЗ.')
+                help='Доцільно, коли основна Gemini 3.1 Flash Lite вичерпала квоту. Усі моделі перевіряють за однаковим ТЗ.')
     st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
                'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
     if not recognized or not subject.strip():
