@@ -45,6 +45,7 @@ LESSONS_PER_CLICK = 1000  # Усі уроки за запуск; контрол�
 BACKUP_MODEL_DEFAULT = 'gemini-3.5-flash-lite'
 THIRD_MODEL_DEFAULT = 'gemini-3.8-flash'  # тільки для зображень/як резерв
 GEMMA_TEXT_MODELS = ('gemma-4-26b-a4b-it', 'gemma-4-31b-it')
+# Gemma 4 supports image inputs in its model specification. API availability is checked per call.
 TEXT_CHUNK_CHARS = 5500
 
 CRITERIA = {
@@ -526,10 +527,13 @@ def _gemini_json(parts, api_key, model, expected=None):
     # Кожен запит надсилаємо щонайбільше раз на модель; успішну відповідь кешуємо.
     # Порядок погоджено: спочатку Gemini, лише потім Gemma для тексту.
     ordered = [model, backup, third]
-    choices = list(dict.fromkeys(ordered + (list(GEMMA_TEXT_MODELS) if expected == 'text' else [])))
+    # Points are text-only; visual batches have JPEG images. Try Gemma 4 after Gemini for both.
+    choices = list(dict.fromkeys(ordered + (list(GEMMA_TEXT_MODELS)
+                                          if expected in ('text', 'points', 'visual') else [])))
     now = time.time()
     # Не звертаємося до моделі, яка щойно вичерпала квоту.
     blocked = st.session_state.setdefault('_tot_model_block_until', {})
+    vision_unsupported = st.session_state.setdefault('_tot_gemma_vision_unsupported', {})
     tried = []
     timeout = httpx.Timeout(connect=12.0, read=45.0, write=20.0, pool=10.0)
     with httpx.Client(timeout=timeout) as client:
@@ -538,21 +542,47 @@ def _gemini_json(parts, api_key, model, expected=None):
                 tried.append(f'{candidate_model}: тимчасово заблокована після API-помилки')
                 continue
             is_gemma = candidate_model.startswith('gemma-4-')
-            # Gemma може не приймати зображення. Не посилаємо їх до Gemma.
-            if is_gemma and any('inline_data' in part for part in parts):
+            has_images = any('inline_data' in part for part in parts)
+            # A 400 response to an image request must not disable text analysis.
+            if is_gemma and has_images and vision_unsupported.get(candidate_model):
+                tried.append(f'{candidate_model}: вхідні зображення API не підтримує')
                 continue
             candidate_config = dict(config)
             if is_gemma:
                 # Для Gemma 4 JSON просимо в тексті. Не передаємо responseSchema,
                 # оскільки її підтримка може відрізнятися від Gemini.
                 candidate_config = {'temperature': 0, 'maxOutputTokens': 2500}
-                # Для Gemma 4 контролюємо навантаження на 16k TPM.
+                # Gemma has 16k input tokens/minute per model on the user's free tier.
+                # Slow down image requests and shrink visual payloads.
                 last = st.session_state.setdefault('_tot_gemma_last_request', {})
-                remaining = 9.0 - (time.monotonic() - float(last.get(candidate_model, 0)))
+                gap = 25.0 if has_images else 12.0
+                remaining = gap - (time.monotonic() - float(last.get(candidate_model, 0)))
                 if remaining > 0:
                     time.sleep(remaining)
                 last[candidate_model] = time.monotonic()
-            candidate_body = {'contents': body['contents'], 'generationConfig': candidate_config}
+            candidate_parts = parts
+            if is_gemma and has_images:
+                # JPEG bytes already come from our own PDF renderer. Reduce resolution
+                # so a few slides fit within the smaller Gemma throughput allowance.
+                from PIL import Image
+                candidate_parts = []
+                for part in parts:
+                    if 'inline_data' not in part:
+                        candidate_parts.append(part)
+                        continue
+                    try:
+                        blob = base64.b64decode(part['inline_data']['data'])
+                        with Image.open(io.BytesIO(blob)) as im:
+                            im = im.convert('RGB')
+                            im.thumbnail((720, 720))
+                            out = io.BytesIO()
+                            im.save(out, format='JPEG', quality=68, optimize=True)
+                            candidate_parts.append({'inline_data': {'mime_type': 'image/jpeg',
+                                'data': base64.b64encode(out.getvalue()).decode('ascii')}})
+                    except Exception:
+                        candidate_parts.append(part)
+            candidate_body = {'contents': [{'role': 'user', 'parts': candidate_parts}],
+                              'generationConfig': candidate_config}
             url = ('https://generativelanguage.googleapis.com/v1beta/models/'
                    f'{candidate_model}:generateContent')
             try:
@@ -586,8 +616,12 @@ def _gemini_json(parts, api_key, model, expected=None):
                 tried.append(f'{candidate_model}: HTTP 404 — модель недоступна; пропущено')
                 continue
             if is_gemma and status in (400, 403):
-                blocked[candidate_model] = time.time() + 3600
-                tried.append(f'{candidate_model}: HTTP {status} — не підтримується поточний запит')
+                if has_images and status == 400:
+                    vision_unsupported[candidate_model] = True
+                    tried.append(f'{candidate_model}: HTTP 400 — зображення недоступні для цієї моделі/API')
+                else:
+                    blocked[candidate_model] = time.time() + 3600
+                    tried.append(f'{candidate_model}: HTTP {status} — не підтримується поточний запит')
                 continue
             if status >= 400:
                 try:
@@ -685,7 +719,9 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
             checkpoint()
     if not points:
         return '?', '?', ['Ключові моменти конспекту не підтверджені цитатами.']
-    batches = _render_slide_batches(pdf_raw)
+    # Two slides per request for a new visual run: safer for Gemma 4's lower TPM.
+    # Preserve historical six-slide checkpoints without discarding completed work.
+    batches = _render_slide_batches(pdf_raw, batch_size=(6 if state.get('batches') else 2))
     items = [{'point_id': i + 1, 'label': p['label']} for i, p in enumerate(points)]
     batch_results = state.setdefault('batches', {})
     for batch in batches:
@@ -959,7 +995,7 @@ def render_tot_tz_review():
     if third_model in ('gemini-2.5-flash-lite', 'gemini-2.5-flash'):
         third_model = THIRD_MODEL_DEFAULT
     st.caption('Порядок текстової перевірки: Gemini 3.1 Flash Lite → Gemini 3.5 Flash Lite → '
-               'Gemini 3.8 Flash → Gemma 4 26B → Gemma 4 31B. '
+               'Gemini 3.8 Flash → Gemma 4 26B → Gemma 4 31B (також для слайдів, якщо API приймає зображення). '
                'Візуальну перевірку слайдів виконують тільки Gemini. '
                'Успішні результати зберігаються після кожної частини.')
     st.caption('Змістові критерії перевіряють Gemma / Gemini лише за дослівними доказами з файлу. '
