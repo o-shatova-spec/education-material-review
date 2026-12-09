@@ -20,6 +20,9 @@ from pathlib import PurePosixPath
 from zipfile import BadZipFile, ZipFile
 
 import httpx
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 import pandas as pd
 import pymupdf
 import streamlit as st
@@ -37,6 +40,8 @@ MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 110 * 1024 * 1024
 MIN_SLIDES = 10
 MIN_WORKSHEET_PAGES = 1
+CHECKPOINT_VERSION = 3
+LESSONS_PER_CLICK = 2
 
 CRITERIA = {
     'teacher': [
@@ -397,57 +402,49 @@ def _render_slide_batches(raw_pdf, batch_size=6):
     return batches
 
 
-def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model):
-    """Перевірка всієї презентації за конспектом, без штрафу за текстові слайди.
+def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
+                    state=None, checkpoint=None):
+    """Check full slides; persist verified *batch output* after every Gemini call.
 
-    Підтвердження є попередньою експертною ознакою, не автоматичним рішенням.
-    Відсутність картинок не означає порушення.
+    Batch checkpoint is keyed by presentation/teacher hashes and model at caller.
     """
+    state = state if state is not None else {}
     if not teacher_text.strip():
-        return '?', '?', ['Конспект відсутній або не містить тексту: зіставлення не виконано.']
-    points = _teacher_key_points(teacher_text, api_key, model)
+        return '?', '?', ['Не знайдено тексту конспекту для порівняння.']
+    points = state.get('points')
+    if points is None:
+        points = _teacher_key_points(teacher_text, api_key, model)
+        state['points'] = points
+        if checkpoint:
+            checkpoint()
     if not points:
-        return '?', '?', ['Неможливо підтвердити ключові моменти дослівними фрагментами конспекту.']
-
-    # Спільна функція основного аналізатора: використовуємо для первинного
-    # визначення візуального вмісту. Для оцінки показуємо Gemini ПОВНІ слайди.
-    shared_notes = []
-    try:
-        buffer = io.BytesIO(raw)
-        buffer.name = filename
-        found, _ = collect_visual_items(buffer)
-        shared_notes.append(f'Спільний модуль визначив візуальних об’єктів: {len(found)}.')
-    except Exception:
-        shared_notes.append('Спільний модуль не повернув об’єкти; повні слайди аналізуються окремо.')
+        return '?', '?', ['Ключові моменти конспекту не підтверджені цитатами.']
     pdf_raw = _slide_pdf(raw, filename)
     batches = _render_slide_batches(pdf_raw)
-    observed = []
     items = [{'point_id': i + 1, 'label': p['label']} for i, p in enumerate(points)]
+    batch_results = state.setdefault('batches', {})
     for batch in batches:
+        batch_id = str(batch[0][0])
+        if batch_id in batch_results:
+            continue
         permitted = [n for n, _ in batch]
         prompt = (
-            'Ти перевіряєш ПОВНІ ЗОБРАЖЕННЯ СЛАЙДІВ НАВЧАЛЬНОЇ ПРЕЗЕНТАЦІЇ. '
-            'Кожне зображення позначено номером перед ним. '
-            'НЕ вимагай зображення на кожному слайді: схеми, таблиці, карти, '
-            'діаграми, формули, часові шкали та логічно структурований текст '
-            'можуть бути належною візуалізацією. '
-            'Перевір ТІЛЬКИ реально видимий зміст. '
-            'Для підтвердженого зв’язку з конспектом поверни point_id (з переліку), '
-            'slide (номер одного з переданих слайдів), '
-            'evidence (до 160 символів: конкретний видимий об’єкт або точний текст), '
-            'kind (схема/таблиця/карта/графік/зображення/структурований текст/інше). '
-            'Якщо не можеш указати конкретне — не додавай зв’язок. '
-            'Також постав supports_lesson=true, лише якщо на переданих слайдах '
-            'є зміст або послідовність, придатні для пояснення теми у занятті; '
-            'це НЕ вимагає анімації чи відео. '
-            'Поверни JSON {"links":[{"point_id":1,"slide":1,"evidence":"...","kind":"..."}],'
-            '"supports_lesson":true}. Не вигадуй іншого. '
-            'КЛЮЧОВІ МОМЕНТИ КОНСПЕКТУ: ' + json.dumps(items, ensure_ascii=False)
+            'Ти перевіряєш ПОВНІ СЛАЙДИ презентації. На кожному зображенні перед ним є номер. '
+            'Фотографії не обов’язкові: схеми, таблиці, карти, графіки, хронологія, '
+            'формули та структурований текст можуть бути придатними для навчання. '
+            'Поверни тільки фактично видимі відповідності ключовим моментам конспекту. '
+            'Кожен link: point_id, slide, evidence (конкретний видимий елемент), kind. '
+            'Якщо доказу немає, не додавай link. '
+            'supports_lesson=true тільки коли є зміст для пояснення теми уроку. '
+            'JSON: {"links":[{"point_id":1,"slide":1,"evidence":"...","kind":"..."}],'
+            '"supports_lesson":true}. '
+            'КЛЮЧОВІ МОМЕНТИ: ' + json.dumps(items, ensure_ascii=False)
         )
         parts = [{'text': prompt}]
         for index, jpg in batch:
             parts.append({'text': f'СЛАЙД {index}'})
-            parts.append({'inline_data': {'mime_type': 'image/jpeg', 'data': base64.b64encode(jpg).decode('ascii')}})
+            parts.append({'inline_data': {'mime_type': 'image/jpeg',
+                        'data': base64.b64encode(jpg).decode('ascii')}})
         response = _gemini_json(parts, api_key, model)
         if not isinstance(response, dict):
             raise RuntimeError('Некоректний JSON візуальної перевірки.')
@@ -457,23 +454,23 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model)
                 continue
             i, slide = link.get('point_id'), link.get('slide')
             evidence = str(link.get('evidence', '')).strip()
-            if isinstance(i, int) and 1 <= i <= len(points) and isinstance(slide, int) and slide in permitted and len(evidence) >= 8:
-                valid.append((i, slide, evidence[:160], str(link.get('kind', ''))))
-        observed.append({'links': valid, 'supports': response.get('supports_lesson') is True})
-
-    covered = {k for chunk in observed for k, _, _, _ in chunk['links']}
-    # Це позитивний доказ лише на рівні висновку моделі, не остаточне підтвердження.
+            if isinstance(i, int) and 1 <= i <= len(points) and isinstance(slide, int) \
+                    and slide in permitted and len(evidence) >= 8:
+                valid.append([i, slide, evidence[:160], str(link.get('kind', ''))])
+        batch_results[batch_id] = {'links': valid,
+                                   'supports': response.get('supports_lesson') is True}
+        if checkpoint:
+            checkpoint()
+    covered = {item[0] for result in batch_results.values() for item in result['links']}
     visual_status = f'Ознаки {len(covered)}/{len(points)}*' if covered else '?'
-    lesson_status = 'Ознаки є*' if any(v['supports'] for v in observed) else '?'
-    evidence_notes = [f'Ключові моменти: {len(covered)}/{len(points)} з попередніми візуальними доказами.']
-    for chunk in observed:
-        for key, slide, evidence, kind in chunk['links']:
+    lesson_status = 'Ознаки є*' if any(r['supports'] for r in batch_results.values()) else '?'
+    evidence_notes = [f'Ключові моменти: {len(covered)}/{len(points)} мають попередні підтвердження.']
+    for result in batch_results.values():
+        for key, slide, evidence, kind in result['links']:
             evidence_notes.append(f'Слайд {slide} · {points[key-1]["label"]} · {kind}: {evidence}')
-    evidence_notes.extend(shared_notes)
     if not covered:
-        evidence_notes.append('Підтверджених зіставлень немає; це НЕ доказ відсутності візуалізації.')
+        evidence_notes.append('Відсутність зіставлень не доводить невідповідність.')
     return visual_status, lesson_status, evidence_notes
-
 
 @st.cache_data(show_spinner=False, max_entries=120)
 def _cached_visual(filename, raw, teacher_text, subject, grade, api_key, model):
@@ -566,6 +563,91 @@ def _xlsx_bytes(tables, notes):
     return output.getvalue()
 
 
+def _drive_connection():
+    """OAuth token of current signed-in user; does not fabricate refresh credentials."""
+    token = st.user.tokens.get('access') if st.user.is_logged_in else None
+    folder_id = st.secrets.get('google_drive', {}).get('root_folder_id')
+    if not token or not folder_id:
+        raise RuntimeError('Для надійного відновлення потрібні вхід через Google та root_folder_id.')
+    return build('drive', 'v3', credentials=Credentials(token=token),
+                 cache_discovery=False), str(folder_id)
+
+
+def _checkpoint_identity(subject, grade, user_email, model, files):
+    """Scope to uploader, class, subject, model and actual file contents."""
+    dig = hashlib.sha256()
+    for name, raw, lesson, component in sorted(files, key=lambda x: x[0]):
+        dig.update(name.encode('utf-8'))
+        dig.update(hashlib.sha256(raw).digest())
+        dig.update(str(lesson).encode())
+        dig.update(component.encode())
+    material = json.dumps([CHECKPOINT_VERSION, user_email, subject.strip(), grade,
+                           model, dig.hexdigest()], ensure_ascii=False)
+    return hashlib.sha256(material.encode('utf-8')).hexdigest()
+
+
+def _checkpoint_filename(identity):
+    return 'tot_tz_checkpoint_' + identity + '.json'
+
+
+def _find_checkpoint(drive, folder, name):
+    safe_name = name.replace("'", "\'")
+    query = f"name = '{safe_name}' and '{folder}' in parents and trashed = false"
+    response = drive.files().list(q=query, fields='nextPageToken,files(id,name)',
+                                  page_size=10, supportsAllDrives=True,
+                                  includeItemsFromAllDrives=True).execute()
+    matches = response.get('files', [])
+    if len(matches) > 1:
+        raise RuntimeError('Знайдено кілька контрольних точок з однаковою назвою.')
+    return matches[0]['id'] if matches else None
+
+
+def _load_checkpoint(drive, file_id):
+    if not file_id:
+        return {'version': CHECKPOINT_VERSION, 'files': {}, 'visual': {}, 'notes': []}
+    raw = drive.files().get_media(fileId=file_id, supportsAllDrives=True).execute()
+    obj = json.loads(raw.decode('utf-8') if isinstance(raw, bytes) else raw)
+    if obj.get('version') != CHECKPOINT_VERSION:
+        raise RuntimeError('Збережений формат контрольної точки несумісний із цією версією.')
+    return obj
+
+
+def _save_checkpoint(drive, folder, name, file_id, state):
+    payload = json.dumps(state, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    media = MediaIoBaseUpload(io.BytesIO(payload), mimetype='application/json', resumable=False)
+    if file_id:
+        drive.files().update(fileId=file_id, media_body=media,
+                             fields='id', supportsAllDrives=True).execute()
+        return file_id
+    result = drive.files().create(body={'name': name, 'parents': [folder],
+                                         'mimeType': 'application/json'},
+                                  media_body=media, fields='id',
+                                  supportsAllDrives=True).execute()
+    return result['id']
+
+
+def _checkpoint_download(state):
+    return json.dumps(state, ensure_ascii=False, indent=2).encode('utf-8')
+
+
+def _render_tot_tables(tables, notes):
+    st.caption('Так — технічно відповідає; Ні — не відповідає; ? — не підтверджено; '
+               'Так* — змістова ознака із цитатою, потрібна перевірка фахівцем.')
+    for name, rows in tables.items():
+        st.subheader(name)
+        if rows:
+            df = pd.DataFrame(rows)
+            st.dataframe(df.style.map(_fmt_color), hide_index=True,
+                         use_container_width=True, height=min(510, 90 + 37 * len(df)))
+    st.download_button('Завантажити три таблиці Excel',
+                       data=_xlsx_bytes(tables, notes),
+                       file_name='perevirka_TZ_TOT.xlsx',
+                       mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                       key='tot_download_xlsx')
+    with st.expander(f'Примітки ({len(notes)})'):
+        for note in dict.fromkeys(notes):
+            st.write(note)
+
 def render_tot_tz_review():
     st.title('Перевірка ТЗ для ТОТ')
     st.caption('Пункт 3.2 · завантаження папками або ZIP · три таблиці · один рядок на урок')
@@ -597,87 +679,172 @@ def render_tot_tz_review():
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
     st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
                'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
-    if st.button('Перевірити весь пакет', type='primary', disabled=not recognized or not subject.strip(),
-                 key='tot_run_bulk'):
-        # Перший етап: фактичні параметри кожного файлу, включно з PDF-копіями.
-        grouped = defaultdict(lambda: defaultdict(list))
-        notes = list(problems)
-        progress = st.progress(0)
-        for i, (name, raw, lesson, component) in enumerate(recognized, 1):
-            try:
-                parsed = _cached_extract(name, raw, component)
-                grouped[lesson][component].append((name, parsed, raw))
-            except Exception as exc:
-                notes.append(f'{name}: не вдалося перевірити файл — {type(exc).__name__}: {exc}')
-            progress.progress(i / len(recognized), text=f'Опрацьовано {i}/{len(recognized)} файлів')
-        # Вибираємо для кожного компонента оригінал DOCX/PPTX, а PDF як резерв.
-        tables = {'Конспект': [], 'Робочий аркуш': [], 'Презентація': []}
-        for lesson in sorted(grouped):
-            for comp, title in [('teacher', 'Конспект'), ('worksheet', 'Робочий аркуш'),
-                                ('presentation', 'Презентація')]:
-                row = _base_row(subject.strip(), grade, lesson)
-                options = grouped[lesson].get(comp, [])
-                if not options:
-                    row['Формат'] = 'Немає'
-                    tables[title].append(row)
-                    continue
-                favorite = '.pptx' if comp == 'presentation' else '.docx'
-                name, selected, selected_raw = next(((n, r, b) for n, r, b in options if n.lower().endswith(favorite)), options[0])
-                row['Файл'] = PurePosixPath(name).name
-                content = {key: '?' for key in CRITERIA[comp]}
-                if ai_key and selected['text'].strip():
-                    try:
-                        content = _cached_ai(selected['text'], comp, ai_key, ai_model)
-                    except Exception as exc:
-                        notes.append(f'{name}: змістова перевірка Gemini не виконана: {exc}')
-                elif not ai_key:
-                    notes.append('GEMINI_API_KEY не налаштовано: зміст позначено «?».')
-                else:
-                    notes.append(f'{name}: немає тексту для доказової перевірки змісту.')
-                _apply_result(row, comp, selected, content)
-                if comp == 'presentation':
-                    teacher_options = grouped[lesson].get('teacher', [])
-                    teacher_text = ''
-                    if teacher_options:
-                        chosen = next(((n, r, b) for n, r, b in teacher_options
-                                       if n.lower().endswith('.docx')), teacher_options[0])
-                        teacher_text = chosen[1].get('text', '')
-                    if ai_key and teacher_text:
-                        try:
-                            visual, purpose, evidence = _cached_visual(
-                                name, selected_raw, teacher_text, subject.strip(),
-                                grade, ai_key, ai_model,
-                            )
-                            row['Візуалізація ключових моментів'] = visual
-                            row['Підтримка заняття / відеоуроку'] = purpose
-                            notes.extend(f'Урок {lesson} · {name}: {line}' for line in evidence)
-                        except Exception as exc:
-                            row['Візуалізація ключових моментів'] = '?'
-                            row['Підтримка заняття / відеоуроку'] = '?'
-                            notes.append(f'Урок {lesson} · {name}: візуальну перевірку не завершено: {type(exc).__name__}: {exc}')
-                    else:
-                        notes.append(f'Урок {lesson}: немає текстового конспекту або Gemini; зіставлення не виконано.')
-                tables[title].append(row)
-        progress.empty()
-        st.session_state['tot_bulk_result'] = (tables, notes)
-    saved = st.session_state.get('tot_bulk_result')
-    if not saved:
+    if not recognized or not subject.strip():
         return
-    tables, notes = saved
-    st.caption('Позначення: Так — перевірено; Ні — порушення; ? — не підтверджено; '
-               'Так* — ШІ знайшов дослівні докази, потрібне рішення фахівця. '
-               'Візуальні ознаки* — попередньо знайдено зв’язок між слайдом і конспектом; відсутність картинки не є порушенням. '
-               'PDF зі сторінками 16:9: кількість слайдів умовна, позначена *.')
-    for name, rows in tables.items():
-        st.subheader(name)
-        if rows:
-            df = pd.DataFrame(rows)
-            st.dataframe(df.style.map(_fmt_color), hide_index=True, use_container_width=True,
-                         height=min(510, 90 + 37 * len(df)))
-    st.download_button('Завантажити три таблиці Excel',
-                       data=_xlsx_bytes(tables, notes), file_name='perevirka_TZ_TOT.xlsx',
-                       mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                       key='tot_download_xlsx')
-    with st.expander(f'Технічні примітки ({len(notes)})'):
-        for message in dict.fromkeys(notes):
-            st.write(message)
+
+    # Persistent checkpoint is tied to the exact materials and user, not a lesson number alone.
+    identity = _checkpoint_identity(subject, grade, str(st.user.get('email') or ''),
+                                    ai_model, recognized)
+    checkpoint_key = 'tot_checkpoint_' + identity
+    checkpoint_id_key = 'tot_checkpoint_id_' + identity
+    name = _checkpoint_filename(identity)
+    if checkpoint_key not in st.session_state:
+        try:
+            drive, folder = _drive_connection()
+            remote_id = _find_checkpoint(drive, folder, name)
+            state = _load_checkpoint(drive, remote_id)
+            st.session_state[checkpoint_key] = state
+            st.session_state[checkpoint_id_key] = remote_id
+        except Exception as exc:
+            st.warning('Не вдалося відновити контрольну точку Google Drive: ' + str(exc))
+            st.session_state[checkpoint_key] = {
+                'version': CHECKPOINT_VERSION, 'files': {}, 'visual': {}, 'notes': []}
+            st.session_state[checkpoint_id_key] = None
+    state = st.session_state[checkpoint_key]
+    done = set(state.get('files', {}))
+    all_lessons = sorted({lesson for _, _, lesson, _ in recognized})
+    complete = []
+    for lesson in all_lessons:
+        entries = [(n, b, c) for n, b, ln, c in recognized if ln == lesson]
+        if all(f'{lesson}|{comp}' in done for comp in {c for _, _, c in entries}):
+            complete.append(lesson)
+    st.write(f'Збережено результатів за компонентами: **{len(done)}**; '
+             f'повністю завершено уроків: **{len(complete)}/{len(all_lessons)}**.')
+    st.caption(f'За один запуск — до {LESSONS_PER_CLICK} уроків, щоб можна було '
+               'переглядати результати й продовжувати після обмеження Gemini.')
+
+    def persist():
+        nonlocal state
+        # Update session first; never discard valid progress on temporary Drive error.
+        st.session_state[checkpoint_key] = state
+        drive, folder = _drive_connection()
+        file_id = st.session_state[checkpoint_id_key]
+        new_id = _save_checkpoint(drive, folder, name, file_id, state)
+        st.session_state[checkpoint_id_key] = new_id
+
+    def report_state():
+        tables = {'Конспект': [], 'Робочий аркуш': [], 'Презентація': []}
+        for key, stored in state.get('files', {}).items():
+            table = stored.get('table')
+            if table in tables:
+                tables[table].append(stored['row'])
+        # Include absent components of a lesson as soon as any result is ready.
+        for lesson in all_lessons:
+            if not any(int(r['Урок']) == lesson for rows in tables.values() for r in rows):
+                continue
+            for title in tables:
+                if not any(int(r['Урок']) == lesson for r in tables[title]):
+                    tables[title].append({'Предмет': subject.strip(), 'Клас': grade,
+                                          'Урок': lesson, 'Формат': 'Немає / не перевірено'})
+        for table in tables:
+            tables[table].sort(key=lambda x: int(x['Урок']))
+        return tables, list(problems) + state.get('notes', [])
+
+    if st.button('Перевірити / продовжити пакет', type='primary', key='tot_run_bulk'):
+        try:
+            # Preflight: do not spend Gemini tokens when persistent saving is unavailable.
+            persist()
+        except Exception as exc:
+            st.error('Запуск зупинено до звернень до Gemini: немає надійного '
+                     'збереження на Google Drive. ' + str(exc))
+        else:
+            if not ai_key:
+                st.error('GEMINI_API_KEY не налаштовано; змістову перевірку не запускали.')
+                return
+            grouped = defaultdict(lambda: defaultdict(list))
+            extraction = st.progress(0, text='Підготовка локальних файлів')
+            for i, (fname, raw, lesson, component) in enumerate(recognized, 1):
+                try:
+                    parsed = _cached_extract(fname, raw, component)
+                    grouped[lesson][component].append((fname, parsed, raw))
+                except Exception as exc:
+                    state.setdefault('notes', []).append(
+                        f'{fname}: помилка читання: {type(exc).__name__}: {exc}')
+                extraction.progress(i / len(recognized),
+                                    text=f'Підготовлено {i}/{len(recognized)} файлів (без Gemini)')
+            extraction.empty()
+            remaining_lessons = [lesson for lesson in sorted(grouped)
+                                 if any(f'{lesson}|{comp}' not in state['files']
+                                        for comp in grouped[lesson])]
+            current_lessons = remaining_lessons[:LESSONS_PER_CLICK]
+            if not current_lessons:
+                st.success('Усі доступні уроки вже опрацьовані; результати відновлено.')
+            else:
+                counter = st.progress(0, text='Перевірка критеріїв Gemini')
+                halted = False
+                for lesson_index, lesson in enumerate(current_lessons):
+                    for component, title in [('teacher', 'Конспект'),
+                                             ('worksheet', 'Робочий аркуш'),
+                                             ('presentation', 'Презентація')]:
+                        options = grouped[lesson].get(component, [])
+                        if not options:
+                            continue
+                        fkey = f'{lesson}|{component}'
+                        if fkey in state['files']:
+                            continue
+                        favorite = '.pptx' if component == 'presentation' else '.docx'
+                        fname, parsed, raw = next(
+                            ((n, r, b) for n, r, b in options if n.lower().endswith(favorite)),
+                            options[0])
+                        row = _base_row(subject.strip(), grade, lesson)
+                        row['Файл'] = PurePosixPath(fname).name
+                        content = {key: '?' for key in CRITERIA[component]}
+                        try:
+                            ai_cache_key = hashlib.sha256((component + '\0' + ai_model + '\0' +
+                                                           parsed['text']).encode('utf-8')).hexdigest()
+                            state.setdefault('ai_cache', {})
+                            if ai_cache_key in state['ai_cache']:
+                                content = state['ai_cache'][ai_cache_key]
+                            elif ai_key and parsed['text'].strip() and component != 'presentation':
+                                content = _cached_ai(parsed['text'], component, ai_key, ai_model)
+                                state['ai_cache'][ai_cache_key] = content
+                                persist()  # Save the completed Gemini call immediately.
+                            _apply_result(row, component, parsed, content)
+                            if component == 'presentation':
+                                teacher_options = grouped[lesson].get('teacher', [])
+                                teacher_text = ''
+                                if teacher_options:
+                                    preferred = next(((n, r, b) for n, r, b in teacher_options
+                                                      if n.lower().endswith('.docx')),
+                                                     teacher_options[0])
+                                    teacher_text = preferred[1].get('text', '')
+                                if ai_key and teacher_text:
+                                    visual_key = hashlib.sha256((ai_model + '\0' +
+                                        hashlib.sha256(raw).hexdigest() + '\0' +
+                                        hashlib.sha256(teacher_text.encode('utf-8')).hexdigest()
+                                        ).encode('utf-8')).hexdigest()
+                                    vstate = state.setdefault('visual', {}).setdefault(visual_key, {})
+                                    visual, purpose, evidence = _verify_visuals(
+                                        fname, raw, teacher_text, subject.strip(), grade,
+                                        ai_key, ai_model, state=vstate, checkpoint=persist)
+                                    row['Візуалізація ключових моментів'] = visual
+                                    row['Підтримка заняття / відеоуроку'] = purpose
+                                    state.setdefault('notes', []).extend(
+                                        f'Урок {lesson} · {fname}: {n}' for n in evidence)
+                            state['files'][fkey] = {'table': title, 'row': row,
+                                                    'file_hash': hashlib.sha256(raw).hexdigest()}
+                            persist()
+                        except Exception as exc:
+                            halted = True
+                            st.error(f'Урок {lesson}, {title}: перевірку призупинено: '
+                                     f'{type(exc).__name__}: {exc}. '
+                                     'Успішні частини залишилися в контрольній точці.')
+                            break
+                    counter.progress((lesson_index + 1) / len(current_lessons),
+                                     text=f'Перевірено уроків у цьому запуску: '
+                                          f'{lesson_index + 1}/{len(current_lessons)}')
+                    if halted:
+                        break
+                counter.empty()
+                if not halted:
+                    st.success('Частину пакета завершено й збережено. '
+                               'Для наступних уроків натисни «Перевірити / продовжити пакет».')
+
+    # Show results even if Gemini failed or processing was interrupted.
+    tables, notes = report_state()
+    if any(tables.values()):
+        _render_tot_tables(tables, notes)
+    st.download_button('Резервна копія прогресу (JSON)',
+                       data=_checkpoint_download(state),
+                       file_name='tot_checkpoint_backup.json', mime='application/json',
+                       key='tot_checkpoint_backup')
