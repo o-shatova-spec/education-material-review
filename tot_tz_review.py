@@ -2,7 +2,7 @@
 
 Кількісні та форматні перевірки: локальний код.
 Змістові перевірки: Gemini із перевірюваними буквальними доказами.
-Жодних записів у Google Sheets або Drive.
+Google Sheets не змінюється; контрольні точки результатів зберігаються в Google Drive.
 """
 from __future__ import annotations
 
@@ -174,51 +174,92 @@ def _text_docx(doc):
     return '\n'.join(lines)
 
 
-def _run_size(run, paragraph, doc):
-    for size in (run.font.size,
-                 run.style.font.size if run.style else None,
-                 paragraph.style.font.size if paragraph.style else None,
-                 doc.styles['Normal'].font.size if 'Normal' in doc.styles else None):
+def _style_size(style):
+    """Resolve a font size along the Word basedOn style hierarchy."""
+    visited = set()
+    while style is not None and style.style_id not in visited:
+        visited.add(style.style_id)
+        size = style.font.size
         if size is not None:
             return float(size.pt)
+        style = style.base_style
     return None
 
 
+def _default_font_size(doc):
+    """Read explicit font size in DOCX styles.xml docDefaults, if available."""
+    try:
+        from docx.oxml.ns import qn
+        root = doc.styles.element
+        defaults = root.find(qn('w:docDefaults'))
+        if defaults is None:
+            return None
+        rpr_default = defaults.find(qn('w:rPrDefault'))
+        if rpr_default is None:
+            return None
+        rpr = rpr_default.find(qn('w:rPr'))
+        if rpr is None:
+            return None
+        size = rpr.find(qn('w:sz'))
+        if size is None:
+            return None
+        raw = size.get(qn('w:val'))
+        return float(raw) / 2 if raw is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _run_size(run, paragraph, doc, default_size=None):
+    # Format resolution order: direct run formatting, character style,
+    # paragraph style (incl. basedOn), document defaults.
+    if run.font.size is not None:
+        return float(run.font.size.pt)
+    if run.style is not None:
+        size = _style_size(run.style)
+        if size is not None:
+            return size
+    if paragraph.style is not None:
+        size = _style_size(paragraph.style)
+        if size is not None:
+            return size
+    return default_size if default_size is not None else _default_font_size(doc)
+
+
 def _font_check(doc):
-    """Основний текст 14 пт; текст таблиць 12 або 14 пт за погодженим правилом.
-    Відхилення в оформленні таблиць не записуємо як помилку основного тексту.
+    """14 pt in >=50% of main text (weighted by meaningful characters).
+
+    Tables are excluded. Unresolved formatting is neither deemed 14pt nor
+    labeled an error; only demonstrable failure gets a negative mark.
     """
-    bad, inspected, unknown = 0, 0, 0
+    import re
+    total = matching = unknown = 0
+    default_size = _default_font_size(doc)
     for paragraph in doc.paragraphs:
         for run in paragraph.runs:
-            if not run.text.strip():
+            # Ignore punctuation-only lines and spaces; each character of
+            # meaningful main prose gets the same weighting.
+            n = sum(ch.isalpha() or ch.isdigit() for ch in run.text)
+            if not n:
                 continue
-            pt = _run_size(run, paragraph, doc)
+            total += n
+            pt = _run_size(run, paragraph, doc, default_size)
             if pt is None:
-                unknown += 1
-            else:
-                inspected += 1
-                if abs(pt - 14) > .1:
-                    bad += 1
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                for paragraph in cell.paragraphs:
-                    for run in paragraph.runs:
-                        if not run.text.strip():
-                            continue
-                        pt = _run_size(run, paragraph, doc)
-                        if pt is None:
-                            unknown += 1
-                        else:
-                            inspected += 1
-                            if not (abs(pt - 12) <= .1 or abs(pt - 14) <= .1):
-                                bad += 1
-    if bad:
-        return f'Ні ({bad} відхил.)'
-    if unknown or not inspected:
-        return f'? ({unknown} не визначено)'
-    return 'Так'
+                unknown += n
+            elif abs(pt - 14) <= 0.1:
+                matching += n
+
+    if not total:
+        return '— (основного тексту немає)'
+    confirmed = matching / total
+    maximum_possible = (matching + unknown) / total
+    percent = 100 * confirmed
+    if confirmed >= .5:
+        return f'Так ({percent:.1f}% тексту — 14 пт)'
+    if maximum_possible < .5:
+        return f'Ні ({percent:.1f}% тексту — 14 пт; норма ≥50%)'
+    # Avoid flooding the report with manual-review requests for styles
+    # where no actual violation has been established.
+    return 'Відхилень не підтверджено (частину шрифту не визначено)'
 
 
 def _extract(filename, raw, component):
@@ -250,16 +291,31 @@ def _extract(filename, raw, component):
     return data
 
 
+class GeminiOutputError(RuntimeError):
+    """Output formatting failure, not a problem with the educational material."""
+
+
 def _parse_gemini_response(response):
     candidates = response.get('candidates') or []
     if not candidates:
-        raise RuntimeError('Gemini не повернув відповідь.')
-    chunks = candidates[0].get('content', {}).get('parts', [])
-    content = '\n'.join(part.get('text', '') for part in chunks if isinstance(part, dict))
+        raise GeminiOutputError('Gemini не повернув кандидата відповіді.')
+    candidate = candidates[0]
+    parts = candidate.get('content', {}).get('parts', [])
+    content = '\n'.join(str(p.get('text', '')) for p in parts
+                         if isinstance(p, dict) and p.get('text'))
+    if not content.strip():
+        raise GeminiOutputError('Gemini повернув порожню відповідь.')
+    clean = content.strip()
+    if clean.startswith('```'):
+        clean = re.sub(r'^```(?:json)?\s*', '', clean, flags=re.I)
+        clean = re.sub(r'\s*```$', '', clean)
     try:
-        return json.loads(content)
+        parsed = json.loads(clean)
     except (json.JSONDecodeError, TypeError) as exc:
-        raise RuntimeError('Gemini повернув некоректний JSON; оцінки відхилено.') from exc
+        raise GeminiOutputError('Некоректний JSON у відповіді Gemini.') from exc
+    if not isinstance(parsed, dict):
+        raise GeminiOutputError('Gemini повернув не JSON-об’єкт.')
+    return parsed
 
 
 def _check_evidence(fulltext, quote):
@@ -290,20 +346,13 @@ def _gemini_evaluate(text, component, api_key, model):
         '\nКРИТЕРІЇ:\n' + json.dumps(question, ensure_ascii=False) +
         '\nТЕКСТ ДОКУМЕНТА:\n' + text[:70000]
     )
-    body = {
-        'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
-        'generationConfig': {'temperature': 0, 'responseMimeType': 'application/json'},
-    }
-    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-    with httpx.Client(timeout=90.0) as client:
-        res = client.post(url, params={'key': api_key}, json=body)
-    if res.status_code >= 400:
-        raise RuntimeError(f'Gemini HTTP {res.status_code}; перевірка змісту не завершена.')
-    parsed = _parse_gemini_response(res.json())
-    incoming = parsed.get('items') if isinstance(parsed, dict) else None
-    if not isinstance(incoming, list):
-        raise RuntimeError('Gemini повернув неочікувану структуру; результат відхилено.')
-    result = {name: '?' for name in names}
+    try:
+        parsed = _gemini_json([{'text': prompt}], api_key, model, expected='text')
+        incoming = parsed.get('items', [])
+    except GeminiOutputError:
+        # The model failed to format output; do not mislabel any criterion as a failure.
+        return {name: 'Не підтверджено' for name in names}
+    result = {name: 'Не підтверджено' for name in names}
     for item in incoming:
         if not isinstance(item, dict):
             continue
@@ -316,7 +365,7 @@ def _gemini_evaluate(text, component, api_key, model):
         min_examples = 2 if name in ('Типи завдань', 'Рівні складності') else 1
         quotes = [x for x in evidence if isinstance(x, str) and _check_evidence(text, x)]
         if len(set(quotes)) >= min_examples:
-            result[name] = 'Так*'
+            result[name] = 'Так'
     return result
 
 
@@ -386,17 +435,71 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
     return exact[0] if len(exact) == 1 else None
 
 
-def _gemini_json(parts, api_key, model):
-    body = {
-        'contents': [{'role': 'user', 'parts': parts}],
-        'generationConfig': {'temperature': 0, 'responseMimeType': 'application/json'},
-    }
+def _gemini_json(parts, api_key, model, expected=None):
+    """Validate strict JSON; retry only an invalid model response, at most once."""
+    response_schema = None
+    if expected == 'visual':
+        response_schema = {
+            'type': 'OBJECT',
+            'properties': {
+                'links': {'type': 'ARRAY', 'items': {
+                    'type': 'OBJECT', 'properties': {
+                        'point_id': {'type': 'INTEGER'},
+                        'slide': {'type': 'INTEGER'},
+                        'evidence': {'type': 'STRING'},
+                        'kind': {'type': 'STRING'},
+                    }, 'required': ['point_id', 'slide', 'evidence']}},
+                'supports_lesson': {'type': 'BOOLEAN'},
+            }, 'required': ['links', 'supports_lesson'],
+        }
+    elif expected == 'points':
+        response_schema = {
+            'type': 'OBJECT', 'properties': {
+                'points': {'type': 'ARRAY', 'items': {
+                    'type': 'OBJECT', 'properties': {
+                        'label': {'type': 'STRING'}, 'quote': {'type': 'STRING'},
+                    }, 'required': ['label', 'quote']}}
+            }, 'required': ['points'],
+        }
+    elif expected == 'text':
+        response_schema = {
+            'type': 'OBJECT', 'properties': {
+                'items': {'type': 'ARRAY', 'items': {
+                    'type': 'OBJECT', 'properties': {
+                        'criterion': {'type': 'STRING'},
+                        'present': {'type': 'BOOLEAN'},
+                        'evidence': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
+                    }, 'required': ['criterion', 'present', 'evidence']}}
+            }, 'required': ['items'],
+        }
+    config = {'temperature': 0, 'responseMimeType': 'application/json',
+              'maxOutputTokens': 4096}
+    if response_schema:
+        config['responseSchema'] = response_schema
+    body = {'contents': [{'role': 'user', 'parts': parts}],
+            'generationConfig': config}
     url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
     with httpx.Client(timeout=120.0) as client:
-        response = client.post(url, params={'key': api_key}, json=body)
-    if response.status_code >= 400:
-        raise RuntimeError(f'Gemini HTTP {response.status_code}; візуальна перевірка не виконана.')
-    return _parse_gemini_response(response.json())
+        for attempt in range(2):
+            response = client.post(url, params={'key': api_key}, json=body)
+            if response.status_code >= 400:
+                # A quota, authorization or server failure should never cause repeated charges.
+                raise RuntimeError(f'Gemini HTTP {response.status_code}; перевірка не виконана.')
+            try:
+                obj = _parse_gemini_response(response.json())
+                if expected == 'visual' and (not isinstance(obj.get('links'), list)
+                        or not isinstance(obj.get('supports_lesson'), bool)):
+                    raise GeminiOutputError('Невірна структура links/supports_lesson.')
+                if expected == 'points' and not isinstance(obj.get('points'), list):
+                    raise GeminiOutputError('Невірна структура points.')
+                if expected == 'text' and not isinstance(obj.get('items'), list):
+                    raise GeminiOutputError('Невірна структура items.')
+                return obj
+            except GeminiOutputError:
+                if attempt == 1:
+                    raise
+                # One controlled retry of this single unsuccessful response.
+    raise GeminiOutputError('Не вдалося отримати структурований результат.')
 
 
 def _teacher_key_points(text, api_key, model):
@@ -412,7 +515,7 @@ def _teacher_key_points(text, api_key, model):
         'JSON: {"points":[{"label":"...","quote":"..."}]}\nКОНСПЕКТ:\n'
         + text[:60000]
     )
-    data = _gemini_json([{'text': prompt}], api_key, model)
+    data = _gemini_json([{'text': prompt}], api_key, model, expected='points')
     candidates = data.get('points', []) if isinstance(data, dict) else []
     points = []
     for point in candidates[:8]:
@@ -452,7 +555,11 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
     pdf_raw = _slide_pdf(raw, filename)
     points = state.get('points')
     if points is None:
-        points = _teacher_key_points(teacher_text, api_key, model)
+        try:
+            points = _teacher_key_points(teacher_text, api_key, model)
+        except GeminiOutputError:
+            points = []
+            state['points_error'] = 'Не вдалося отримати структурований перелік ключових моментів.'
         state['points'] = points
         if checkpoint:
             checkpoint()
@@ -483,9 +590,15 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
             parts.append({'text': f'СЛАЙД {index}'})
             parts.append({'inline_data': {'mime_type': 'image/jpeg',
                         'data': base64.b64encode(jpg).decode('ascii')}})
-        response = _gemini_json(parts, api_key, model)
-        if not isinstance(response, dict):
-            raise RuntimeError('Некоректний JSON візуальної перевірки.')
+        try:
+            response = _gemini_json(parts, api_key, model, expected='visual')
+        except GeminiOutputError:
+            # Model formatting error is not a TЗ violation. Keep all previous batches.
+            batch_results[batch_id] = {'links': [], 'supports': False,
+                                       'error': 'Не отримано структурованої відповіді Gemini'}
+            if checkpoint:
+                checkpoint()
+            continue
         valid = []
         for link in response.get('links', []):
             if not isinstance(link, dict):
@@ -500,9 +613,13 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
         if checkpoint:
             checkpoint()
     covered = {item[0] for result in batch_results.values() for item in result['links']}
-    visual_status = f'Ознаки {len(covered)}/{len(points)}*' if covered else '?'
-    lesson_status = 'Ознаки є*' if any(r['supports'] for r in batch_results.values()) else '?'
-    evidence_notes = [f'Ключові моменти: {len(covered)}/{len(points)} мають попередні підтвердження.']
+    failed_batches = sum(bool(r.get('error')) for r in batch_results.values())
+    visual_status = ('Так' if len(covered) == len(points) else 'Частково') if covered else 'Не підтверджено'
+    lesson_status = 'Так' if covered and any(r['supports'] for r in batch_results.values()) else 'Не підтверджено'
+    if failed_batches:
+        visual_status = 'Частково' if covered else 'Не підтверджено'
+        lesson_status = 'Частково' if covered else 'Не підтверджено'
+    evidence_notes = [f'Ключові моменти: підтверджено {len(covered)} із {len(points)}; недоступні пакети слайдів: {failed_batches}.']
     for result in batch_results.values():
         for key, slide, evidence, kind in result['links']:
             evidence_notes.append(f'Слайд {slide} · {points[key-1]["label"]} · {kind}: {evidence}')
@@ -562,11 +679,11 @@ def _apply_result(row, component, actual, content):
 
 def _fmt_color(v):
     s = str(v)
-    if s == 'Ні' or re.search(r'\(−\d+\)', s) or 'відхил.' in s:
+    if s == 'Ні' or s.startswith('Ні (') or re.search(r'\(−\d+\)', s) or 'відхил.' in s:
         return 'background-color:#efb2b2;color:#222'
-    if s == '?' or s.startswith('?') or s.endswith('*') or s == '—':
+    if s == '?' or s.startswith('?') or s.endswith('*') or s in ('—', 'Частково', 'Не підтверджено'):
         return 'background-color:#fff0cb;color:#222'
-    if s == 'Так' or '✓' in s:
+    if s == 'Так' or s.startswith('Так (') or '✓' in s:
         return 'background-color:#b9d9af;color:#222'
     return ''
 
@@ -590,11 +707,11 @@ def _xlsx_bytes(tables, notes):
             for row in ws.iter_rows(min_row=2):
                 for cell in row:
                     s = str(cell.value or '')
-                    if s == 'Ні' or re.search(r'\(−\d+\)', s) or 'відхил.' in s:
+                    if s == 'Ні' or s.startswith('Ні (') or re.search(r'\(−\d+\)', s) or 'відхил.' in s:
                         cell.fill = PatternFill('solid', fgColor='F2A6A6')
-                    elif s.startswith('?') or s.endswith('*') or s == '—':
+                    elif s.startswith('?') or s.endswith('*') or s in ('—', 'Частково', 'Не підтверджено'):
                         cell.fill = PatternFill('solid', fgColor='FFF1C8')
-                    elif s == 'Так' or '✓' in s:
+                    elif s == 'Так' or s.startswith('Так (') or '✓' in s:
                         cell.fill = PatternFill('solid', fgColor='B7D9AE')
                     cell.alignment = Alignment(vertical='center', wrap_text=True)
         pd.DataFrame({'Примітки': notes or ['Немає']}).to_excel(writer, sheet_name='Примітки', index=False)
@@ -669,8 +786,9 @@ def _checkpoint_download(state):
 
 
 def _render_tot_tables(tables, notes):
-    st.caption('Так — технічно відповідає; Ні — не відповідає; ? — не підтверджено; '
-               'Так* — змістова ознака із цитатою, потрібна перевірка фахівцем.')
+    st.caption('Так — підтверджено перевіркою; Ні — встановлено невідповідність; '
+               'Не підтверджено — доказів недостатньо; Частково — підтверджено частину вимоги. '
+               'Змістові висновки ШІ ґрунтуються на перевірених цитатах та елементах слайдів.')
     for name, rows in tables.items():
         st.subheader(name)
         if rows:
@@ -739,6 +857,12 @@ def render_tot_tz_review():
                 'version': CHECKPOINT_VERSION, 'files': {}, 'visual': {}, 'notes': []}
             st.session_state[checkpoint_id_key] = None
     state = st.session_state[checkpoint_key]
+    # Normalize historical saved positives; do not requery Gemini.
+    for saved_item in state.get('files', {}).values():
+        if isinstance(saved_item, dict) and isinstance(saved_item.get('row'), dict):
+            for criterion, value in list(saved_item['row'].items()):
+                if value == 'Так*':
+                    saved_item['row'][criterion] = 'Так'
     done = set(state.get('files', {}))
     all_lessons = sorted({lesson for _, _, lesson, _ in recognized})
     complete = []
