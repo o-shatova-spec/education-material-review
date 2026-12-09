@@ -41,7 +41,7 @@ MAX_ARCHIVE_BYTES = 110 * 1024 * 1024
 MIN_SLIDES = 10
 MIN_WORKSHEET_PAGES = 1
 CHECKPOINT_VERSION = 3
-LESSONS_PER_CLICK = 2
+LESSONS_PER_CLICK = 1000  # Усі уроки за запуск; контрольні точки після компонентів
 
 CRITERIA = {
     'teacher': [
@@ -484,51 +484,36 @@ def _gemini_json(parts, api_key, model, expected=None):
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
     url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-    # Повторюємо лише тимчасові помилки 429/5xx або мережі. Відповіді 401/403
-    # (права доступу) і 400 (помилка запиту) не повторюємо.
-    # Обмеження: максимум три HTTP-спроби для одного незавершеного запиту.
-    retry_delays = (2.0, 6.0)
-    with httpx.Client(timeout=120.0) as client:
-        for attempt in range(3):
+    # Один HTTP-запит: не чекаємо 3 x 120 секунд при 503.
+    # Окреме повторне звернення допускається для неправильно сформованого JSON,
+    # але НЕ для тимчасової недоступності Gemini.
+    timeout = httpx.Timeout(connect=12.0, read=45.0, write=20.0, pool=10.0)
+    with httpx.Client(timeout=timeout) as client:
+        try:
+            response = client.post(url, params={'key': api_key}, json=body)
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise GeminiTransientError('Gemini: тимчасова мережева помилка; повтори не виконувалися.') from exc
+        status = response.status_code
+        if status in (429, 500, 502, 503, 504):
+            raise GeminiTransientError(f'Gemini HTTP {status}; запит відкладено без повторних спроб.')
+        if status >= 400:
             try:
-                response = client.post(url, params={'key': api_key}, json=body)
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
-                if attempt == 2:
-                    raise GeminiTransientError('Gemini: тимчасова помилка з’єднання після 3 спроб.') from exc
-                time.sleep(retry_delays[attempt])
-                continue
-            status = response.status_code
-            if status in (429, 500, 502, 503, 504):
-                if attempt == 2:
-                    raise GeminiTransientError(
-                        f'Gemini HTTP {status} після 3 спроб; компонент залишено для повторної перевірки.')
-                # Retry-After is optional and may be an HTTP date; only bounded numeric seconds are used.
-                retry_after = response.headers.get('Retry-After', '')
-                try:
-                    delay = max(retry_delays[attempt], min(float(retry_after), 15.0))
-                except (ValueError, TypeError):
-                    delay = retry_delays[attempt]
-                time.sleep(delay)
-                continue
-            if status >= 400:
-                raise RuntimeError(f'Gemini HTTP {status}; перевірка не виконана.')
-            try:
-                obj = _parse_gemini_response(response.json())
-                if expected == 'visual' and (not isinstance(obj.get('links'), list)
-                        or not isinstance(obj.get('supports_lesson'), bool)):
-                    raise GeminiOutputError('Невірна структура links/supports_lesson.')
-                if expected == 'points' and not isinstance(obj.get('points'), list):
-                    raise GeminiOutputError('Невірна структура points.')
-                if expected == 'text' and not isinstance(obj.get('items'), list):
-                    raise GeminiOutputError('Невірна структура items.')
-                return obj
-            except (GeminiOutputError, ValueError):
-                if attempt == 2:
-                    raise GeminiOutputError('Gemini після повторних спроб не повернув коректний JSON.')
-                # Некоректний JSON: не змінюємо критерії і не позначаємо
-                # документ як такий, що не відповідає ТЗ.
-                continue
-    raise GeminiOutputError('Не вдалося отримати структурований результат.')
+                details = response.json().get('error', {}).get('message', '')
+            except (ValueError, TypeError, AttributeError):
+                details = ''
+            raise RuntimeError(f'Gemini HTTP {status}: {str(details)[:300]}')
+        try:
+            obj = _parse_gemini_response(response.json())
+        except (ValueError, TypeError) as exc:
+            raise GeminiOutputError('Gemini повернув некоректний JSON.') from exc
+        if expected == 'visual' and (not isinstance(obj.get('links'), list)
+                or not isinstance(obj.get('supports_lesson'), bool)):
+            raise GeminiOutputError('Невірна структура links/supports_lesson.')
+        if expected == 'points' and not isinstance(obj.get('points'), list):
+            raise GeminiOutputError('Невірна структура points.')
+        if expected == 'text' and not isinstance(obj.get('items'), list):
+            raise GeminiOutputError('Невірна структура items.')
+        return obj
 
 
 def _teacher_key_points(text, api_key, model):
@@ -900,9 +885,10 @@ def render_tot_tz_review():
         if all(f'{lesson}|{comp}' in done for comp in {c for _, _, c in entries}):
             complete.append(lesson)
     st.write(f'Збережено результатів за компонентами: **{len(done)}**; '
-             f'повністю завершено уроків: **{len(complete)}/{len(all_lessons)}**.')
-    st.caption(f'За один запуск — до {LESSONS_PER_CLICK} уроків, щоб можна було '
-               'переглядати результати й продовжувати після обмеження Gemini.')
+             f'повністю завершено уроків: **{len(complete)}/{len(all_lessons)}**; '
+             f'технічних проміжних результатів: **{len(state.get("partial", {}))}**.')
+    st.caption('За один запуск обробляємо весь пакет. Успішні результати зберігаються; '
+               'після недоступності Gemini технічна перевірка триває без повторних запитів.')
 
     def persist():
         nonlocal state
@@ -915,7 +901,9 @@ def render_tot_tz_review():
 
     def report_state():
         tables = {'Конспект': [], 'Робочий аркуш': [], 'Презентація': []}
-        for key, stored in state.get('files', {}).items():
+        merged_items = dict(state.get('partial', {}))
+        merged_items.update(state.get('files', {}))
+        for key, stored in merged_items.items():
             table = stored.get('table')
             if table in tables:
                 tables[table].append(stored['row'])
@@ -963,6 +951,8 @@ def render_tot_tz_review():
             else:
                 counter = st.progress(0, text='Перевірка критеріїв Gemini')
                 halted = False
+                gemini_unavailable = False
+                state.setdefault('partial', {})
                 for lesson_index, lesson in enumerate(current_lessons):
                     for component, title in [('teacher', 'Конспект'),
                                              ('worksheet', 'Робочий аркуш'),
@@ -980,6 +970,19 @@ def render_tot_tz_review():
                         row = _base_row(subject.strip(), grade, lesson)
                         row['Файл'] = PurePosixPath(fname).name
                         content = {key: '?' for key in CRITERIA[component]}
+                        # Коли Gemini тимчасово недоступний, технічні показники
+                        # все одно формуються й зберігаються для всього пакета.
+                        if gemini_unavailable:
+                            _apply_result(row, component, parsed, content)
+                            state['partial'][fkey] = {
+                                'table': title, 'row': row, 'reason': 'Gemini тимчасово недоступний'}
+                            try:
+                                persist()
+                            except Exception as save_exc:
+                                halted = True
+                                st.error('Помилка збереження: ' + str(save_exc))
+                                break
+                            continue
                         try:
                             ai_cache_key = hashlib.sha256((component + '\0' + ai_model + '\0' +
                                                            parsed['text']).encode('utf-8')).hexdigest()
@@ -1035,19 +1038,24 @@ def render_tot_tz_review():
                                     row['Підтримка заняття / відеоуроку'] = purpose
                                     state.setdefault('notes', []).extend(
                                         f'Урок {lesson} · {fname}: {n}' for n in evidence)
+                            state['partial'].pop(fkey, None)
                             state['files'][fkey] = {'table': title, 'row': row,
                                                     'file_hash': hashlib.sha256(raw).hexdigest()}
                             persist()
                         except GeminiTransientError as exc:
-                            # Збережені відповіді не повторюємо. Цей компонент лишається
-                            # незавершеним; наступні компоненти та уроки перевіряємо далі.
+                            # Circuit breaker: після першої 429/503/мережевої помилки
+                            # не витрачаємо запити на решту компонентів у цьому запуску.
+                            # Натомість зберігаємо технічні параметри всіх файлів.
+                            gemini_unavailable = True
+                            _apply_result(row, component, parsed, content)
+                            state['partial'][fkey] = {
+                                'table': title, 'row': row, 'reason': str(exc)}
+                            st.warning(f'Урок {lesson}, {title}: {exc} '
+                                       'Решту пакета опрацьовуємо технічно, без запитів Gemini.')
                             note = f'Урок {lesson}, {title}: {exc}'
-                            st.warning(note + ' Інші компоненти продовжуємо перевіряти.')
                             notes = state.setdefault('notes', [])
                             if note not in notes:
                                 notes.append(note)
-                            # Зберігаємо вже завершені частини, але НЕ створюємо
-                            # state[files][fkey], щоб не позначати компонент готовим.
                             try:
                                 persist()
                             except Exception as save_exc:
@@ -1068,8 +1076,11 @@ def render_tot_tz_review():
                         break
                 counter.empty()
                 if not halted:
-                    st.success('Частину пакета завершено й збережено. '
-                               'Для незавершених компонентів та наступних уроків натисни «Перевірити / продовжити пакет».')
+                    if gemini_unavailable:
+                        st.info('Технічну перевірку пакета збережено. Змістові критерії '
+                                'відкладені до відновлення Gemini; повторних запитів у цьому запуску не було.')
+                    else:
+                        st.success('Доступні компоненти пакета перевірено й збережено.')
 
     # Show results even if Gemini failed or processing was interrupted.
     tables, notes = report_state()
