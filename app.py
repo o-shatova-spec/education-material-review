@@ -23,6 +23,7 @@ from zipfile import ZipFile, BadZipFile
 from tz_checks import check_file_volume, check_presentation_pdf, count_extent as tz_count_extent
 from docx_page_counter import count_document_extent
 from google_sheet_volume_writer import preview as preview_sheet_volume, write as write_sheet_volume, SHEET_ID
+from tot_tz_review import render_tot_tz_review
 
 
 def count_extent(filename, content):
@@ -875,6 +876,19 @@ def render_report(review):
     report.append('*Результат є попереднім ШІ-аналізом, а не офіційним експертним висновком.*')
     return '\n\n'.join(report)
 
+
+# Окрема навігація; попередній функціонал основного аналізатора не змінено.
+with st.sidebar:
+    st.divider()
+    selected_tool = st.radio(
+        'Інструменти перевірки',
+        ['Основний аналіз матеріалів', 'Перевірка ТЗ для ТОТ'],
+        key='selected_review_tool',
+    )
+
+if selected_tool == 'Перевірка ТЗ для ТОТ':
+    render_tot_tz_review()
+    st.stop()
 
 st.title('Аналіз навчальних посібників')
 st.caption('Один запуск — мовна, науково-педагогічна та візуальна експертиза PDF, DOCX і презентацій PPTX')
