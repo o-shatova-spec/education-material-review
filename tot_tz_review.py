@@ -295,6 +295,11 @@ class GeminiOutputError(RuntimeError):
     """Output formatting failure, not a problem with the educational material."""
 
 
+class GeminiTransientError(RuntimeError):
+    """Temporary Gemini/network failure. Leave this component pending for a later run."""
+
+
+
 def _parse_gemini_response(response):
     candidates = response.get('candidates') or []
     if not candidates:
@@ -479,12 +484,34 @@ def _gemini_json(parts, api_key, model, expected=None):
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
     url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
+    # Повторюємо лише тимчасові помилки 429/5xx або мережі. Відповіді 401/403
+    # (права доступу) і 400 (помилка запиту) не повторюємо.
+    # Обмеження: максимум три HTTP-спроби для одного незавершеного запиту.
+    retry_delays = (2.0, 6.0)
     with httpx.Client(timeout=120.0) as client:
-        for attempt in range(2):
-            response = client.post(url, params={'key': api_key}, json=body)
-            if response.status_code >= 400:
-                # A quota, authorization or server failure should never cause repeated charges.
-                raise RuntimeError(f'Gemini HTTP {response.status_code}; перевірка не виконана.')
+        for attempt in range(3):
+            try:
+                response = client.post(url, params={'key': api_key}, json=body)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                if attempt == 2:
+                    raise GeminiTransientError('Gemini: тимчасова помилка з’єднання після 3 спроб.') from exc
+                time.sleep(retry_delays[attempt])
+                continue
+            status = response.status_code
+            if status in (429, 500, 502, 503, 504):
+                if attempt == 2:
+                    raise GeminiTransientError(
+                        f'Gemini HTTP {status} після 3 спроб; компонент залишено для повторної перевірки.')
+                # Retry-After is optional and may be an HTTP date; only bounded numeric seconds are used.
+                retry_after = response.headers.get('Retry-After', '')
+                try:
+                    delay = max(retry_delays[attempt], min(float(retry_after), 15.0))
+                except (ValueError, TypeError):
+                    delay = retry_delays[attempt]
+                time.sleep(delay)
+                continue
+            if status >= 400:
+                raise RuntimeError(f'Gemini HTTP {status}; перевірка не виконана.')
             try:
                 obj = _parse_gemini_response(response.json())
                 if expected == 'visual' and (not isinstance(obj.get('links'), list)
@@ -495,10 +522,12 @@ def _gemini_json(parts, api_key, model, expected=None):
                 if expected == 'text' and not isinstance(obj.get('items'), list):
                     raise GeminiOutputError('Невірна структура items.')
                 return obj
-            except GeminiOutputError:
-                if attempt == 1:
-                    raise
-                # One controlled retry of this single unsuccessful response.
+            except (GeminiOutputError, ValueError):
+                if attempt == 2:
+                    raise GeminiOutputError('Gemini після повторних спроб не повернув коректний JSON.')
+                # Некоректний JSON: не змінюємо критерії і не позначаємо
+                # документ як такий, що не відповідає ТЗ.
+                continue
     raise GeminiOutputError('Не вдалося отримати структурований результат.')
 
 
@@ -1009,6 +1038,23 @@ def render_tot_tz_review():
                             state['files'][fkey] = {'table': title, 'row': row,
                                                     'file_hash': hashlib.sha256(raw).hexdigest()}
                             persist()
+                        except GeminiTransientError as exc:
+                            # Збережені відповіді не повторюємо. Цей компонент лишається
+                            # незавершеним; наступні компоненти та уроки перевіряємо далі.
+                            note = f'Урок {lesson}, {title}: {exc}'
+                            st.warning(note + ' Інші компоненти продовжуємо перевіряти.')
+                            notes = state.setdefault('notes', [])
+                            if note not in notes:
+                                notes.append(note)
+                            # Зберігаємо вже завершені частини, але НЕ створюємо
+                            # state[files][fkey], щоб не позначати компонент готовим.
+                            try:
+                                persist()
+                            except Exception as save_exc:
+                                halted = True
+                                st.error('Не вдалося зберегти контрольну точку: ' + str(save_exc))
+                                break
+                            continue
                         except Exception as exc:
                             halted = True
                             st.error(f'Урок {lesson}, {title}: перевірку призупинено: '
@@ -1023,7 +1069,7 @@ def render_tot_tz_review():
                 counter.empty()
                 if not halted:
                     st.success('Частину пакета завершено й збережено. '
-                               'Для наступних уроків натисни «Перевірити / продовжити пакет».')
+                               'Для незавершених компонентів та наступних уроків натисни «Перевірити / продовжити пакет».')
 
     # Show results even if Gemini failed or processing was interrupted.
     tables, notes = report_state()
