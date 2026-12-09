@@ -43,7 +43,9 @@ MIN_WORKSHEET_PAGES = 1
 CHECKPOINT_VERSION = 3
 LESSONS_PER_CLICK = 1000  # Усі уроки за запуск; контрольні точки після компонентів
 BACKUP_MODEL_DEFAULT = 'gemini-3.5-flash-lite'
-THIRD_MODEL_DEFAULT = 'gemini-3.8-flash'  # Доступна третя модель; безкоштовний ліміт проєкту 5 RPM / 20 RPD
+THIRD_MODEL_DEFAULT = 'gemini-3.8-flash'  # тільки для зображень/як резерв
+GEMMA_TEXT_MODELS = ('gemma-4-26b-a4b-it', 'gemma-4-31b-it')
+TEXT_CHUNK_CHARS = 5500
 
 CRITERIA = {
     'teacher': [
@@ -332,49 +334,74 @@ def _check_evidence(fulltext, quote):
     return len(q) >= 12 and q in norm(fulltext)
 
 
-def _gemini_evaluate(text, component, api_key, model):
-    """Жорсткий контракт: лише буквальні цитати з вхідного документа.
+def _split_review_text(text, max_chars=TEXT_CHUNK_CHARS):
+    """Детерміновані частини без втрати символів, щоб не перевищувати Gemma TPM."""
+    if not text:
+        return []
+    return [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
 
-    Кожен критерій має хоча б 1 доказовий фрагмент; багатотипність/рівні — 2.
-    Непідтверджений результат НЕ перетворюється на «Так».
+
+def _gemini_evaluate(text, component, api_key, model, chunk_state=None, checkpoint=None):
+    """Змістові критерії: кожний фрагмент перевіряється рівно один раз після збереження.
+
+    Gemini використовується першим; Gemma 4 — лише резерв для тексту. Цитати перевіряються локально. Результати
+    зберігаються після кожного успішного фрагмента, а не тільки після всього DOCX.
     """
     names = CRITERIA[component]
-    # Не надсилаємо весь пакет одним запитом, щоб не змішувати уроки.
+    chunks = _split_review_text(text)
+    if not chunks:
+        return {name: 'Не підтверджено' for name in names}
+    if chunk_state is None:
+        chunk_state = {}
     question = [dict(criterion=x, meaning=DEFINITIONS[x]) for x in names]
-    prompt = (
-        'Перевір ЛИШЕ наявність змістових елементів згідно з визначенням. '
-        'ЖОДНИХ припущень, додавання фактів або переказу замість цитат. '
-        'Для кожного критерію поверни item з полями criterion, present (boolean), '
-        'evidence (масив буквальних цитат підряд із тексту нижче). '
-        'Якщо не можеш підтвердити критерію дослівними цитатами, present=false і evidence=[]. '
-        'Для «Типи завдань» і «Рівні складності» надай не менше ДВОХ різних прикладів. '
-        'Заголовок сам по собі не є доказом реалізації змісту. '
-        'Не додавай інших критеріїв. Поверни тільки JSON об’єкт {"items":[...]}.'
-        '\nКРИТЕРІЇ:\n' + json.dumps(question, ensure_ascii=False) +
-        '\nТЕКСТ ДОКУМЕНТА:\n' + text[:70000]
-    )
-    try:
+    for index, chunk in enumerate(chunks):
+        chunk_key = str(index)
+        if chunk_key in chunk_state:
+            continue
+        prompt = (
+            'Перевір тільки наведений ФРАГМЕНТ документа за критеріями. '
+            'Це частина документа: відсутність елемента у фрагменті НЕ означає '
+            'відсутність у цілому документі. Не домислюй. '
+            'Поверни лише JSON {"items":[{"criterion":"...","present":true,'
+            '"evidence":["дослівна цитата"]}]}. Для відсутніх доказів present=false '
+            'і evidence=[]. Для типів завдань і рівнів складності наведи до 3 '
+            'РІЗНИХ прикладів, якщо вони є, без вигадок. '
+            'Цитати мають бути точними підрядками ФРАГМЕНТА. '
+            'Критерії: ' + json.dumps(question, ensure_ascii=False) +
+            '\nФРАГМЕНТ:\n' + chunk
+        )
         parsed = _gemini_json([{'text': prompt}], api_key, model, expected='text')
-        incoming = parsed.get('items', [])
-    except GeminiOutputError:
-        # A formatting failure is an unfinished API evaluation, never a completed review.
-        raise
-    result = {name: 'Не підтверджено' for name in names}
-    for item in incoming:
-        if not isinstance(item, dict):
-            continue
-        name = item.get('criterion')
-        if name not in result or item.get('present') is not True:
-            continue
-        evidence = item.get('evidence')
-        if not isinstance(evidence, list):
-            continue
-        min_examples = 2 if name in ('Типи завдань', 'Рівні складності') else 1
-        quotes = [x for x in evidence if isinstance(x, str) and _check_evidence(text, x)]
-        if len(set(quotes)) >= min_examples:
-            result[name] = 'Так'
-    return result
-
+        verified = {}
+        for item in parsed.get('items', []):
+            if not isinstance(item, dict) or item.get('present') is not True:
+                continue
+            name = item.get('criterion')
+            if name not in names:
+                continue
+            evidence = item.get('evidence') or []
+            quotes = [x for x in evidence if isinstance(x, str) and _check_evidence(chunk, x)]
+            if quotes:
+                verified[name] = list(dict.fromkeys(quotes))[:4]
+        chunk_state[chunk_key] = {
+            'quotes': verified,
+            'model': st.session_state.get('_tot_last_success_model', model),
+            'hash': hashlib.sha256(chunk.encode('utf-8')).hexdigest(),
+        }
+        if checkpoint:
+            checkpoint()
+    all_quotes = {name: set() for name in names}
+    for index, chunk in enumerate(chunks):
+        saved = chunk_state.get(str(index), {})
+        if saved.get('hash') != hashlib.sha256(chunk.encode('utf-8')).hexdigest():
+            raise GeminiOutputError('Змінився вміст фрагмента: перевірка неповна.')
+        for name, quotes in saved.get('quotes', {}).items():
+            if name in all_quotes:
+                all_quotes[name].update(x for x in quotes if _check_evidence(text, x))
+    return {
+        name: ('Так' if len(all_quotes[name]) >=
+               (2 if name in ('Типи завдань', 'Рівні складності') else 1)
+               else 'Не підтверджено') for name in names
+    }
 
 
 
@@ -497,9 +524,9 @@ def _gemini_json(parts, api_key, model, expected=None):
         third = THIRD_MODEL_DEFAULT
     # Порядок моделей не змінює ключ контрольної точки й критерії ТЗ.
     # Кожен запит надсилаємо щонайбільше раз на модель; успішну відповідь кешуємо.
-    prefer_backup = st.session_state.get('tot_prefer_backup', True)
-    ordered = [backup, model, third] if prefer_backup else [model, backup, third]
-    choices = list(dict.fromkeys(x for x in ordered if x))
+    # Порядок погоджено: спочатку Gemini, лише потім Gemma для тексту.
+    ordered = [model, backup, third]
+    choices = list(dict.fromkeys(ordered + (list(GEMMA_TEXT_MODELS) if expected == 'text' else [])))
     now = time.time()
     # Не звертаємося до моделі, яка щойно вичерпала квоту.
     blocked = st.session_state.setdefault('_tot_model_block_until', {})
@@ -510,10 +537,26 @@ def _gemini_json(parts, api_key, model, expected=None):
             if float(blocked.get(candidate_model, 0) or 0) > now:
                 tried.append(f'{candidate_model}: тимчасово заблокована після API-помилки')
                 continue
+            is_gemma = candidate_model.startswith('gemma-4-')
+            # Gemma може не приймати зображення. Не посилаємо їх до Gemma.
+            if is_gemma and any('inline_data' in part for part in parts):
+                continue
+            candidate_config = dict(config)
+            if is_gemma:
+                # Для Gemma 4 JSON просимо в тексті. Не передаємо responseSchema,
+                # оскільки її підтримка може відрізнятися від Gemini.
+                candidate_config = {'temperature': 0, 'maxOutputTokens': 2500}
+                # Для Gemma 4 контролюємо навантаження на 16k TPM.
+                last = st.session_state.setdefault('_tot_gemma_last_request', {})
+                remaining = 9.0 - (time.monotonic() - float(last.get(candidate_model, 0)))
+                if remaining > 0:
+                    time.sleep(remaining)
+                last[candidate_model] = time.monotonic()
+            candidate_body = {'contents': body['contents'], 'generationConfig': candidate_config}
             url = ('https://generativelanguage.googleapis.com/v1beta/models/'
                    f'{candidate_model}:generateContent')
             try:
-                response = client.post(url, params={'key': api_key}, json=body)
+                response = client.post(url, params={'key': api_key}, json=candidate_body)
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
                 blocked[candidate_model] = time.time() + 600
                 tried.append(f'{candidate_model}: мережева помилка ({type(exc).__name__})')
@@ -542,6 +585,10 @@ def _gemini_json(parts, api_key, model, expected=None):
                 blocked[candidate_model] = float('inf')
                 tried.append(f'{candidate_model}: HTTP 404 — модель недоступна; пропущено')
                 continue
+            if is_gemma and status in (400, 403):
+                blocked[candidate_model] = time.time() + 3600
+                tried.append(f'{candidate_model}: HTTP {status} — не підтримується поточний запит')
+                continue
             if status >= 400:
                 try:
                     details = response.json().get('error', {}).get('message', '')
@@ -550,16 +597,19 @@ def _gemini_json(parts, api_key, model, expected=None):
                 raise RuntimeError(f'Gemini {candidate_model} HTTP {status}: {str(details)[:350]}')
             try:
                 obj = _parse_gemini_response(response.json())
-            except (ValueError, TypeError) as exc:
-                raise GeminiOutputError(
-                    f'{candidate_model}: не вдалося прочитати JSON відповіді.') from exc
+            except (GeminiOutputError, ValueError, TypeError):
+                tried.append(f'{candidate_model}: некоректний структурований результат')
+                continue
             if expected == 'visual' and (not isinstance(obj.get('links'), list)
                     or not isinstance(obj.get('supports_lesson'), bool)):
-                raise GeminiOutputError('Невірна структура links/supports_lesson.')
+                tried.append(f'{candidate_model}: некоректна схема visual')
+                continue
             if expected == 'points' and not isinstance(obj.get('points'), list):
-                raise GeminiOutputError('Невірна структура points.')
+                tried.append(f'{candidate_model}: некоректна схема points')
+                continue
             if expected == 'text' and not isinstance(obj.get('items'), list):
-                raise GeminiOutputError('Невірна структура items.')
+                tried.append(f'{candidate_model}: некоректна схема items')
+                continue
             st.session_state['_tot_last_success_model'] = candidate_model
             return obj
     raise GeminiTransientError(
@@ -908,12 +958,11 @@ def render_tot_tz_review():
     third_model = str(st.secrets.get('GEMINI_THIRD_MODEL', THIRD_MODEL_DEFAULT)).strip()
     if third_model in ('gemini-2.5-flash-lite', 'gemini-2.5-flash'):
         third_model = THIRD_MODEL_DEFAULT
-    st.caption(f'Основна: {ai_model}; резервна: {backup_model}; третя: {third_model}. '
-               'За 429/503 переходимо до наступної моделі, без повторів; 404 пропускаємо.')
-    st.checkbox('Спочатку використовувати Gemini 3.5 Flash Lite',
-                value=True, key='tot_prefer_backup',
-                help='Доцільно, коли основна Gemini 3.1 Flash Lite вичерпала квоту. Усі моделі перевіряють за однаковим ТЗ.')
-    st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
+    st.caption('Порядок текстової перевірки: Gemini 3.1 Flash Lite → Gemini 3.5 Flash Lite → '
+               'Gemini 3.8 Flash → Gemma 4 26B → Gemma 4 31B. '
+               'Візуальну перевірку слайдів виконують тільки Gemini. '
+               'Успішні результати зберігаються після кожної частини.')
+    st.caption('Змістові критерії перевіряють Gemma / Gemini лише за дослівними доказами з файлу. '
                'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
     if not recognized or not subject.strip():
         return
@@ -1084,11 +1133,15 @@ def render_tot_tz_review():
                             if ai_cache_key in state['ai_cache']:
                                 content = state['ai_cache'][ai_cache_key]
                             elif ai_key and parsed['text'].strip() and component != 'presentation':
-                                content = _cached_ai(parsed['text'], component, ai_key, ai_model)
+                                text_progress = state.setdefault('text_chunks', {}).setdefault(ai_cache_key, {})
+                                content = _gemini_evaluate(
+                                    parsed['text'], component, ai_key, ai_model,
+                                    chunk_state=text_progress, checkpoint=persist)
                                 state['ai_cache'][ai_cache_key] = content
-                                state.setdefault('ai_cache_models', {})[ai_cache_key] = (
-                                    st.session_state.get('_tot_last_success_model', ai_model))
-                                persist()  # Save the completed Gemini call immediately.
+                                state.setdefault('ai_cache_models', {})[ai_cache_key] = ', '.join(
+                                    dict.fromkeys(v.get('model', ai_model)
+                                                  for v in text_progress.values()))
+                                persist()  # Completion checkpoint: avoid repeated full-document analysis.
                             _apply_result(row, component, parsed, content)
                             used_models = []
                             if component != 'presentation' and parsed['text'].strip():
