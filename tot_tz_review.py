@@ -43,6 +43,7 @@ MIN_WORKSHEET_PAGES = 1
 CHECKPOINT_VERSION = 3
 LESSONS_PER_CLICK = 1000  # Усі уроки за запуск; контрольні точки після компонентів
 BACKUP_MODEL_DEFAULT = 'gemini-3.5-flash-lite'
+THIRD_MODEL_DEFAULT = 'gemini-2.5-flash-lite'
 
 CRITERIA = {
     'teacher': [
@@ -442,7 +443,7 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
 
 
 def _gemini_json(parts, api_key, model, expected=None):
-    """Одна спроба основною, при 429/5xx — одна резервною моделлю.
+    """По одній спробі на модель: основна, резервна і третя.
 
     Повертаємо лише валідний JSON. Фактична модель фіксується в session_state,
     а викликач зберігає її в контрольній точці разом із результатом.
@@ -489,10 +490,11 @@ def _gemini_json(parts, api_key, model, expected=None):
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
     backup = str(st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)).strip()
-    # Резервна модель має пріоритет, доки в основної вичерпано квоту.
-    # Порядок не змінює ключ контрольної точки чи критерії ТЗ.
+    third = str(st.secrets.get('GEMINI_THIRD_MODEL', THIRD_MODEL_DEFAULT)).strip()
+    # Порядок моделей не змінює ключ контрольної точки й критерії ТЗ.
+    # Кожен запит надсилаємо щонайбільше раз на модель; успішну відповідь кешуємо.
     prefer_backup = st.session_state.get('tot_prefer_backup', True)
-    ordered = [backup, model] if prefer_backup else [model, backup]
+    ordered = [backup, model, third] if prefer_backup else [model, backup, third]
     choices = list(dict.fromkeys(x for x in ordered if x))
     now = time.time()
     # Не звертаємося до моделі, яка щойно вичерпала квоту.
@@ -552,7 +554,7 @@ def _gemini_json(parts, api_key, model, expected=None):
             st.session_state['_tot_last_success_model'] = candidate_model
             return obj
     raise GeminiTransientError(
-        'Недоступні основна та резервна моделі; технічний аналіз триває. '
+        'Жодна з налаштованих моделей не відповіла; технічний аналіз триває. '
         + '; '.join(tried))
 
 
@@ -894,9 +896,10 @@ def render_tot_tz_review():
     ai_key = st.secrets.get('GEMINI_API_KEY', '')
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
     backup_model = st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)
-    st.caption(f'Основна модель: {ai_model}; резервна: {backup_model}. '
-               'При 429/503 автоматично використовується резервна без повторів.')
-    st.checkbox('Спочатку використовувати резервну Gemini 3.5 Flash Lite',
+    third_model = st.secrets.get('GEMINI_THIRD_MODEL', THIRD_MODEL_DEFAULT)
+    st.caption(f'Основна: {ai_model}; резервна: {backup_model}; третя: {third_model}. '
+               'За 429/503 пробуємо наступну модель один раз, без повторів.')
+    st.checkbox('Спочатку використовувати Gemini 3.5 Flash Lite',
                 value=True, key='tot_prefer_backup',
                 help='Доцільно, коли основна Gemini 3.1 Flash Lite вичерпала квоту. Обидві моделі перевіряють за однаковим ТЗ.')
     st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
