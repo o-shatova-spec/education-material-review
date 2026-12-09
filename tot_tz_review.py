@@ -8,6 +8,7 @@ import csv
 import hashlib
 import re
 from collections import Counter, defaultdict
+import pandas as pd
 from io import BytesIO, StringIO
 
 import pymupdf
@@ -350,6 +351,109 @@ def _check_file(filename, raw, component, lesson, subject, grade):
     return out
 
 
+def _simple_summary(rows, entries, subject, grade):
+    """Один урок = один рядок. Супровідні PDF не рахуються новим компонентом."""
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r['Урок'], r['Файл'])].append(r)
+    by_lesson = defaultdict(lambda: {
+        'Предмет': subject, 'Клас': grade, 'Урок': None,
+        'Конспект DOCX': '—', 'Конспект PDF': '—',
+        'Презентація PDF': '—', 'Презентація PPTX': '—',
+        'Аркуш DOCX': '—', 'Аркуш PDF': '—',
+        'ТЗ: конспект': '—', 'ТЗ: аркуш': '—', 'ТЗ: презентація': '—',
+    })
+    c_cols = {
+        ('teacher_guide', '.docx'): 'Конспект DOCX',
+        ('teacher_guide', '.pdf'): 'Конспект PDF',
+        ('presentation', '.pdf'): 'Презентація PDF',
+        ('presentation', '.pptx'): 'Презентація PPTX',
+        ('worksheet', '.docx'): 'Аркуш DOCX',
+        ('worksheet', '.pdf'): 'Аркуш PDF',
+    }
+    types_by_lesson = defaultdict(lambda: defaultdict(list))
+    for f, component, lesson in entries:
+        types_by_lesson[lesson][component].append(f.name)
+        by_lesson[lesson]['Урок'] = lesson
+    for (lesson, filename), checks in groups.items():
+        if filename == '—':
+            continue
+        component = next((c for f, c, ln in entries if f.name == filename and ln == lesson), None)
+        if component is None:
+            continue
+        ext = '.' + filename.rsplit('.', 1)[-1].lower()
+        col = c_cols.get((component, ext))
+        if not col:
+            continue
+        count_row = next((r for r in checks if r['Критерій ТЗ'] in
+                          ('Кількість слайдів на урок', 'Обсяг на урок', 'Обсяг конспектів')), None)
+        if count_row:
+            actual = count_row['Фактично']
+            # Для конспекту показуємо лише фактичну кількість сторінок.
+            if component == 'teacher_guide':
+                import re as _re
+                found = _re.search(r'(\d+) сторін', str(actual))
+                actual = found.group(1) if found else 'н/в'
+            elif component == 'presentation' and ext == '.pdf' and                     count_row['Результат'] == 'Потрібна перевірка макета PDF':
+                actual = '? (PDF-макет)'
+            else:
+                import re as _re
+                found = _re.search(r'^(\d+)', str(actual))
+                actual = found.group(1) if found else 'н/в'
+        else:
+            actual = 'н/в'
+        current = by_lesson[lesson][col]
+        by_lesson[lesson][col] = str(actual) if current == '—' else str(current) + ' / ' + str(actual)
+
+    for lesson, row in by_lesson.items():
+        for comp, field in [('teacher_guide', 'ТЗ: конспект'),
+                            ('worksheet', 'ТЗ: аркуш'),
+                            ('presentation', 'ТЗ: презентація')]:
+            # За наявності DOCX і PDF одного матеріалу зміст/формат оцінюємо за DOCX.
+            # Для презентації пріоритет PPTX, PDF використовується як додаткова версія.
+            names = types_by_lesson[lesson][comp]
+            if not names:
+                row[field] = 'НЕМАЄ ФАЙЛУ'
+                continue
+            primary_ext = '.pptx' if comp == 'presentation' else '.docx'
+            primary = next((n for n in names if n.lower().endswith(primary_ext)), names[0])
+            checks = groups.get((lesson, primary), [])
+            notes = []
+            fmt = next((r for r in checks if r['Критерій ТЗ'] == 'Формат'), None)
+            if fmt and fmt['Результат'] == 'Не відповідає':
+                notes.append('неправильний формат')
+            font = next((r for r in checks if r['Критерій ТЗ'] == 'Шрифт'), None)
+            if font and font['Результат'] == 'Не відповідає':
+                notes.append('шрифт: відхилення')
+            elif font and font['Результат'].startswith('Не перевірено'):
+                notes.append('шрифт: ?')
+            volume_key = 'Кількість слайдів на урок' if comp == 'presentation' else 'Обсяг на урок'
+            volume = next((r for r in checks if r['Критерій ТЗ'] == volume_key), None)
+            if volume:
+                if volume['Результат'] == 'Не відповідає':
+                    notes.append('бракує ' + str(volume['Не вистачає']))
+                elif volume['Результат'] != 'Відповідає':
+                    notes.append('обсяг: ?')
+            if comp == 'presentation':
+                ratio = next((r for r in checks if r['Критерій ТЗ'] == 'Співвідношення сторін'), None)
+                if ratio and ratio['Результат'] == 'Не відповідає':
+                    notes.append('не 16:9')
+                elif ratio and ratio['Результат'] != 'Відповідає':
+                    notes.append('16:9: ?')
+                # Візуалізація і призначення не доводяться кількісно.
+                notes.append('зміст: перевірити')
+            else:
+                content = next((r for r in checks if r['Критерій ТЗ'] == 'Підсумок змістових ознак'), None)
+                if content:
+                    import re as _re
+                    match = _re.search(r'(\d+) із (\d+)', content['Фактично'])
+                    if match:
+                        notes.append(f'зміст: {match.group(1)}/{match.group(2)}*')
+                notes.append('зміст: перевірити')
+            row[field] = '; '.join(notes) if notes else 'Відповідає'
+    return [by_lesson[k] for k in sorted(by_lesson)]
+
+
 def _csv_bytes(rows):
     stream = StringIO()
     writer = csv.DictWriter(stream, fieldnames=list(rows[0]), delimiter=';', extrasaction='ignore')
@@ -358,17 +462,23 @@ def _csv_bytes(rows):
     return stream.getvalue().encode('utf-8-sig')
 
 
+def _style_cells(val):
+    x = str(val)
+    if 'НЕМАЄ' in x or 'бракує ' in x or 'неправильний формат' in x or 'не 16:9' in x or 'відхилення' in x:
+        return 'background-color: #f3aaaa; color: #202020'
+    if '?' in x or 'перевірити' in x or 'зміст:' in x:
+        return 'background-color: #fff0c9; color: #202020'
+    if x not in ('—', 'н/в', ''):
+        return 'background-color: #b7d7aa; color: #202020'
+    return ''
+
+
 def render_tot_tz_review():
     st.title('Перевірка ТЗ для ТОТ')
-    st.caption('Пункт 3.2 — три компоненти комплекту до уроку')
-    st.info('Завантажте пакет файлів і натисніть «Перевірити». На виході — одна таблиця: '
-            'вимога ТЗ, фактичне значення, нестача, результат. '
-            'Там, де наявність або якість змісту не можна довести підрахунком, '
-            'це прямо позначено. Google Sheets не змінюється.')
-
+    st.caption('Пункт 3.2 · Один урок = один рядок · Нижній мінімум: 10 слайдів і 1 сторінка аркуша')
     subject = st.text_input('Навчальний предмет', key='tot_subject')
     grade = st.selectbox('Клас', list(range(5, 13)), key='tot_grade')
-    uploads = st.file_uploader('Завантажте пакет конспектів, робочих аркушів і презентацій',
+    uploads = st.file_uploader('Завантажте конспекти, робочі аркуші та презентації',
                                type=['docx', 'pdf', 'pptx'], accept_multiple_files=True,
                                key='tot_uploads')
     entries = []
@@ -384,7 +494,6 @@ def render_tot_tz_review():
             lesson = st.number_input('Урок — ' + f.name, min_value=1, max_value=999,
                                      value=1, step=1, key='tot_lesson_' + digest)
         entries.append((f, component, int(lesson)))
-
     if st.button('Перевірити відповідність ТЗ', disabled=not entries,
                  type='primary', key='tot_run'):
         rows, errors = [], []
@@ -394,34 +503,23 @@ def render_tot_tz_review():
                                         lesson, subject.strip(), grade))
             except Exception as exc:
                 errors.append(f'{f.name}: {type(exc).__name__}: {exc}')
-        coverage = defaultdict(set)
-        for _, component, lesson in entries:
-            coverage[lesson].add(component)
-        for lesson, components in sorted(coverage.items()):
-            for component in COMPONENTS:
-                if component not in components:
-                    rows.append(_item(subject.strip(), grade, lesson, component, '—',
-                                      'Наявність компонента в комплекті', '1 компонент',
-                                      '0', '1 компонент', 'Не відповідає',
-                                      'Файл відповідного компонента не завантажено.'))
-        st.session_state['tot_results_v2'] = (rows, errors)
-
-    saved = st.session_state.get('tot_results_v2')
+        summary = _simple_summary(rows, entries, subject.strip(), grade)
+        st.session_state['tot_simple_result'] = (summary, errors)
+    saved = st.session_state.get('tot_simple_result')
     if not saved:
         return
-    rows, errors = saved
-    st.subheader('Таблиця перевірки відповідності ТЗ 3.2')
+    summary, errors = saved
     for error in errors:
         st.error(error)
-    if not rows:
-        st.warning('Немає результатів для відображення.')
+    if not summary:
+        st.warning('Немає даних для таблиці.')
         return
-    st.dataframe(rows, use_container_width=True, hide_index=True,
-                 column_config={'Пояснення': st.column_config.TextColumn(width='large')})
-    summary = Counter(r['Результат'] for r in rows)
-    st.caption('Перевірок: ' + str(len(rows)) + ' · Не відповідає: ' +
-               str(summary['Не відповідає']) + ' · Решта містить підтверджені '
-               'технічні параметри або явно позначені обмеження перевірки.')
-    st.download_button('Завантажити всю таблицю перевірки (CSV)',
-                       data=_csv_bytes(rows), file_name='perevirka_tz_tot_3_2.csv',
-                       mime='text/csv', key='tot_download_csv')
+    st.subheader('Зведена таблиця за уроками')
+    st.caption('Зелене — числовий параметр відповідає ТЗ; червоне — порушення; '
+               'жовте — змістова вимога потребує підтвердження. * — знайдені лише текстові ознаки.')
+    df = pd.DataFrame(summary)
+    styled = df.style.map(_style_cells, subset=list(df.columns[3:]))
+    st.dataframe(styled, use_container_width=True, hide_index=True, height=min(600, 85 + len(df) * 38))
+    st.download_button('Завантажити просту таблицю (CSV)',
+                       data=_csv_bytes(summary), file_name='tot_tz_simple.csv',
+                       mime='text/csv', key='tot_download_simple')
