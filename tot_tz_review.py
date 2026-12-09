@@ -489,7 +489,11 @@ def _gemini_json(parts, api_key, model, expected=None):
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
     backup = str(st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)).strip()
-    choices = list(dict.fromkeys([x for x in [model, backup] if x]))
+    # Резервна модель має пріоритет, доки в основної вичерпано квоту.
+    # Порядок не змінює ключ контрольної точки чи критерії ТЗ.
+    prefer_backup = st.session_state.get('tot_prefer_backup', True)
+    ordered = [backup, model] if prefer_backup else [model, backup]
+    choices = list(dict.fromkeys(x for x in ordered if x))
     now = time.time()
     # Не звертаємося до моделі, яка щойно вичерпала квоту.
     blocked = st.session_state.setdefault('_tot_model_block_until', {})
@@ -511,8 +515,21 @@ def _gemini_json(parts, api_key, model, expected=None):
             status = response.status_code
             if status in (429, 500, 502, 503, 504):
                 # 429 може бути денним лімітом; не спамимо повторними запитами.
-                blocked[candidate_model] = time.time() + (86400 if status == 429 else 900)
-                tried.append(f'{candidate_model}: HTTP {status}')
+                try:
+                    payload_error = response.json().get('error', {})
+                    message = str(payload_error.get('message', ''))
+                except (ValueError, TypeError, AttributeError):
+                    message = ''
+                # 429 не завжди означає денну квоту. Не блокуємо модель на
+                # 24 години через коротке перевищення RPM або TPM.
+                is_daily = bool(re.search(r'per.?day|daily|requests.?per.?day|RPD', message, re.I))
+                if status == 429:
+                    cooldown = 3600 if is_daily else 90
+                else:
+                    cooldown = 90
+                blocked[candidate_model] = time.time() + cooldown
+                tried.append(f'{candidate_model}: HTTP {status}' +
+                             (f' ({message[:170]})' if message else ''))
                 continue
             if status >= 400:
                 try:
@@ -879,6 +896,9 @@ def render_tot_tz_review():
     backup_model = st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)
     st.caption(f'Основна модель: {ai_model}; резервна: {backup_model}. '
                'При 429/503 автоматично використовується резервна без повторів.')
+    st.checkbox('Спочатку використовувати резервну Gemini 3.5 Flash Lite',
+                value=True, key='tot_prefer_backup',
+                help='Доцільно, коли основна Gemini 3.1 Flash Lite вичерпала квоту. Обидві моделі перевіряють за однаковим ТЗ.')
     st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
                'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
     if not recognized or not subject.strip():
@@ -973,7 +993,14 @@ def render_tot_tz_review():
                       if item.get('models_used')]
         return tables, list(problems) + provenance + state.get('notes', [])
 
-    if st.button('Перевірити / продовжити пакет', type='primary', key='tot_run_bulk'):
+    unfinished = max(0, len({f'{ln}|{comp}' for _, _, ln, comp in recognized}) - len(done))
+    if unfinished:
+        st.info(f'Незавершених компонентів: {unfinished}. Раніше завершені перевірки '
+                'повторно не надсилаються до Gemini. Знак ? означає, що зміст ще не перевірено.')
+    run_label = ('Завершити змістову перевірку' if state.get('partial')
+                 else 'Перевірити весь пакет')
+    if st.button(run_label, type='primary', key='tot_run_bulk'):
+
         try:
             # Preflight: do not spend Gemini tokens when persistent saving is unavailable.
             persist()
@@ -1170,8 +1197,9 @@ def render_tot_tz_review():
     tables, notes = report_state()
     if any(tables.values()):
         _render_tot_tables(tables, notes)
+    st.caption('Повна змістова перевірка можлива тільки після успішних відповідей Gemini. '
+               'Технічно перевірені документи зі знаком ? не вважаються повністю перевіреними.')
     st.download_button('Резервна копія прогресу (JSON)',
                        data=_checkpoint_download(state),
                        file_name='tot_checkpoint_backup.json', mime='application/json',
                        key='tot_checkpoint_backup')
-
