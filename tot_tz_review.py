@@ -6,7 +6,11 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import os
+import subprocess
+import tempfile
 import io
 import json
 import re
@@ -20,6 +24,9 @@ import pandas as pd
 import pymupdf
 import streamlit as st
 from docx import Document
+
+# Використовуємо спільний засіб виявлення візуальних об’єктів із основного аналізатора.
+from visual_review import collect_visual_items
 from pptx import Presentation
 
 from docx_page_counter import count_document_extent
@@ -308,6 +315,170 @@ def _gemini_evaluate(text, component, api_key, model):
     return result
 
 
+
+
+def _slide_pdf(raw, name):
+    """Отримати PDF слайдів: для PDF — як є, для PPTX — через LibreOffice.
+
+    Не підмінюємо конвертацію відображенням лише тексту слайда.
+    """
+    if name.lower().endswith('.pdf'):
+        return raw
+    if not name.lower().endswith('.pptx'):
+        raise ValueError('Для візуальної перевірки потрібен PPTX або PDF.')
+    with tempfile.TemporaryDirectory(prefix='tot_slides_') as tmp:
+        input_file = os.path.join(tmp, 'presentation.pptx')
+        output_dir = os.path.join(tmp, 'converted')
+        os.mkdir(output_dir)
+        with open(input_file, 'wb') as file:
+            file.write(raw)
+        result = subprocess.run(
+            ['libreoffice', '-env:UserInstallation=file://' + os.path.join(tmp, 'lo_profile'),
+             '--headless', '--convert-to', 'pdf', '--outdir', output_dir, input_file],
+            capture_output=True, text=True, timeout=90, check=False,
+        )
+        outfile = os.path.join(output_dir, 'presentation.pdf')
+        if result.returncode != 0 or not os.path.isfile(outfile):
+            raise RuntimeError('Не вдалося візуалізувати PPTX через LibreOffice.')
+        with open(outfile, 'rb') as file:
+            return file.read()
+
+
+def _gemini_json(parts, api_key, model):
+    body = {
+        'contents': [{'role': 'user', 'parts': parts}],
+        'generationConfig': {'temperature': 0, 'responseMimeType': 'application/json'},
+    }
+    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
+    with httpx.Client(timeout=120.0) as client:
+        response = client.post(url, params={'key': api_key}, json=body)
+    if response.status_code >= 400:
+        raise RuntimeError(f'Gemini HTTP {response.status_code}; візуальна перевірка не виконана.')
+    return _parse_gemini_response(response.json())
+
+
+def _teacher_key_points(text, api_key, model):
+    """Ключові навчальні моменти — тільки з буквальними доказами конспекту."""
+    if not text.strip():
+        return []
+    prompt = (
+        'Знайди до 8 конкретних ключових змістових моментів ЦЬОГО уроку, '
+        'які можна співвіднести із презентацією. Не вигадуй тем чи результатів. '
+        'Для кожного поверни label (до 90 символів) та quote — дослівний '
+        'фрагмент з конспекту довжиною щонайменше 12 символів, що доводить label. '
+        'Не додавати моментів без дослівного доказу. '
+        'JSON: {"points":[{"label":"...","quote":"..."}]}\nКОНСПЕКТ:\n'
+        + text[:60000]
+    )
+    data = _gemini_json([{'text': prompt}], api_key, model)
+    candidates = data.get('points', []) if isinstance(data, dict) else []
+    points = []
+    for point in candidates[:8]:
+        if not isinstance(point, dict):
+            continue
+        quote = str(point.get('quote', ''))
+        label = str(point.get('label', '')).strip()[:90]
+        if label and _check_evidence(text, quote) and label not in [x['label'] for x in points]:
+            points.append({'label': label, 'quote': quote})
+    return points
+
+
+def _render_slide_batches(raw_pdf, batch_size=6):
+    with pymupdf.open(stream=raw_pdf, filetype='pdf') as pdf:
+        batches = []
+        for start in range(0, len(pdf), batch_size):
+            batch = []
+            for index in range(start, min(start + batch_size, len(pdf))):
+                # Рендер усієї сторінки: схема, карта, таблиця, графік і текст —
+                # всі допустимі способи візуалізації; картинки не обов'язкові.
+                pix = pdf[index].get_pixmap(matrix=pymupdf.Matrix(1.25, 1.25), alpha=False)
+                batch.append((index + 1, pix.tobytes('jpeg', jpg_quality=78)))
+            batches.append(batch)
+    return batches
+
+
+def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model):
+    """Перевірка всієї презентації за конспектом, без штрафу за текстові слайди.
+
+    Підтвердження є попередньою експертною ознакою, не автоматичним рішенням.
+    Відсутність картинок не означає порушення.
+    """
+    if not teacher_text.strip():
+        return '?', '?', ['Конспект відсутній або не містить тексту: зіставлення не виконано.']
+    points = _teacher_key_points(teacher_text, api_key, model)
+    if not points:
+        return '?', '?', ['Неможливо підтвердити ключові моменти дослівними фрагментами конспекту.']
+
+    # Спільна функція основного аналізатора: використовуємо для первинного
+    # визначення візуального вмісту. Для оцінки показуємо Gemini ПОВНІ слайди.
+    shared_notes = []
+    try:
+        buffer = io.BytesIO(raw)
+        buffer.name = filename
+        found, _ = collect_visual_items(buffer)
+        shared_notes.append(f'Спільний модуль визначив візуальних об’єктів: {len(found)}.')
+    except Exception:
+        shared_notes.append('Спільний модуль не повернув об’єкти; повні слайди аналізуються окремо.')
+    pdf_raw = _slide_pdf(raw, filename)
+    batches = _render_slide_batches(pdf_raw)
+    observed = []
+    items = [{'point_id': i + 1, 'label': p['label']} for i, p in enumerate(points)]
+    for batch in batches:
+        permitted = [n for n, _ in batch]
+        prompt = (
+            'Ти перевіряєш ПОВНІ ЗОБРАЖЕННЯ СЛАЙДІВ НАВЧАЛЬНОЇ ПРЕЗЕНТАЦІЇ. '
+            'Кожне зображення позначено номером перед ним. '
+            'НЕ вимагай зображення на кожному слайді: схеми, таблиці, карти, '
+            'діаграми, формули, часові шкали та логічно структурований текст '
+            'можуть бути належною візуалізацією. '
+            'Перевір ТІЛЬКИ реально видимий зміст. '
+            'Для підтвердженого зв’язку з конспектом поверни point_id (з переліку), '
+            'slide (номер одного з переданих слайдів), '
+            'evidence (до 160 символів: конкретний видимий об’єкт або точний текст), '
+            'kind (схема/таблиця/карта/графік/зображення/структурований текст/інше). '
+            'Якщо не можеш указати конкретне — не додавай зв’язок. '
+            'Також постав supports_lesson=true, лише якщо на переданих слайдах '
+            'є зміст або послідовність, придатні для пояснення теми у занятті; '
+            'це НЕ вимагає анімації чи відео. '
+            'Поверни JSON {"links":[{"point_id":1,"slide":1,"evidence":"...","kind":"..."}],'
+            '"supports_lesson":true}. Не вигадуй іншого. '
+            'КЛЮЧОВІ МОМЕНТИ КОНСПЕКТУ: ' + json.dumps(items, ensure_ascii=False)
+        )
+        parts = [{'text': prompt}]
+        for index, jpg in batch:
+            parts.append({'text': f'СЛАЙД {index}'})
+            parts.append({'inline_data': {'mime_type': 'image/jpeg', 'data': base64.b64encode(jpg).decode('ascii')}})
+        response = _gemini_json(parts, api_key, model)
+        if not isinstance(response, dict):
+            raise RuntimeError('Некоректний JSON візуальної перевірки.')
+        valid = []
+        for link in response.get('links', []):
+            if not isinstance(link, dict):
+                continue
+            i, slide = link.get('point_id'), link.get('slide')
+            evidence = str(link.get('evidence', '')).strip()
+            if isinstance(i, int) and 1 <= i <= len(points) and isinstance(slide, int) and slide in permitted and len(evidence) >= 8:
+                valid.append((i, slide, evidence[:160], str(link.get('kind', ''))))
+        observed.append({'links': valid, 'supports': response.get('supports_lesson') is True})
+
+    covered = {k for chunk in observed for k, _, _, _ in chunk['links']}
+    # Це позитивний доказ лише на рівні висновку моделі, не остаточне підтвердження.
+    visual_status = f'Ознаки {len(covered)}/{len(points)}*' if covered else '?'
+    lesson_status = 'Ознаки є*' if any(v['supports'] for v in observed) else '?'
+    evidence_notes = [f'Ключові моменти: {len(covered)}/{len(points)} з попередніми візуальними доказами.']
+    for chunk in observed:
+        for key, slide, evidence, kind in chunk['links']:
+            evidence_notes.append(f'Слайд {slide} · {points[key-1]["label"]} · {kind}: {evidence}')
+    evidence_notes.extend(shared_notes)
+    if not covered:
+        evidence_notes.append('Підтверджених зіставлень немає; це НЕ доказ відсутності візуалізації.')
+    return visual_status, lesson_status, evidence_notes
+
+
+@st.cache_data(show_spinner=False, max_entries=120)
+def _cached_visual(filename, raw, teacher_text, subject, grade, api_key, model):
+    return _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model)
+
 @st.cache_data(show_spinner=False, max_entries=500)
 def _cached_extract(name, raw, component):
     return _extract(name, raw, component)
@@ -435,7 +606,7 @@ def render_tot_tz_review():
         for i, (name, raw, lesson, component) in enumerate(recognized, 1):
             try:
                 parsed = _cached_extract(name, raw, component)
-                grouped[lesson][component].append((name, parsed))
+                grouped[lesson][component].append((name, parsed, raw))
             except Exception as exc:
                 notes.append(f'{name}: не вдалося перевірити файл — {type(exc).__name__}: {exc}')
             progress.progress(i / len(recognized), text=f'Опрацьовано {i}/{len(recognized)} файлів')
@@ -451,7 +622,7 @@ def render_tot_tz_review():
                     tables[title].append(row)
                     continue
                 favorite = '.pptx' if comp == 'presentation' else '.docx'
-                name, selected = next(((n, r) for n, r in options if n.lower().endswith(favorite)), options[0])
+                name, selected, selected_raw = next(((n, r, b) for n, r, b in options if n.lower().endswith(favorite)), options[0])
                 row['Файл'] = PurePosixPath(name).name
                 content = {key: '?' for key in CRITERIA[comp]}
                 if ai_key and selected['text'].strip():
@@ -464,6 +635,28 @@ def render_tot_tz_review():
                 else:
                     notes.append(f'{name}: немає тексту для доказової перевірки змісту.')
                 _apply_result(row, comp, selected, content)
+                if comp == 'presentation':
+                    teacher_options = grouped[lesson].get('teacher', [])
+                    teacher_text = ''
+                    if teacher_options:
+                        chosen = next(((n, r, b) for n, r, b in teacher_options
+                                       if n.lower().endswith('.docx')), teacher_options[0])
+                        teacher_text = chosen[1].get('text', '')
+                    if ai_key and teacher_text:
+                        try:
+                            visual, purpose, evidence = _cached_visual(
+                                name, selected_raw, teacher_text, subject.strip(),
+                                grade, ai_key, ai_model,
+                            )
+                            row['Візуалізація ключових моментів'] = visual
+                            row['Підтримка заняття / відеоуроку'] = purpose
+                            notes.extend(f'Урок {lesson} · {name}: {line}' for line in evidence)
+                        except Exception as exc:
+                            row['Візуалізація ключових моментів'] = '?'
+                            row['Підтримка заняття / відеоуроку'] = '?'
+                            notes.append(f'Урок {lesson} · {name}: візуальну перевірку не завершено: {type(exc).__name__}: {exc}')
+                    else:
+                        notes.append(f'Урок {lesson}: немає текстового конспекту або Gemini; зіставлення не виконано.')
                 tables[title].append(row)
         progress.empty()
         st.session_state['tot_bulk_result'] = (tables, notes)
@@ -473,6 +666,7 @@ def render_tot_tz_review():
     tables, notes = saved
     st.caption('Позначення: Так — перевірено; Ні — порушення; ? — не підтверджено; '
                'Так* — ШІ знайшов дослівні докази, потрібне рішення фахівця. '
+               'Візуальні ознаки* — попередньо знайдено зв’язок між слайдом і конспектом; відсутність картинки не є порушенням. '
                'PDF зі сторінками 16:9: кількість слайдів умовна, позначена *.')
     for name, rows in tables.items():
         st.subheader(name)
