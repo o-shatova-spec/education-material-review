@@ -343,72 +343,83 @@ def _split_review_text(text, max_chars=TEXT_CHUNK_CHARS):
 
 
 def _gemini_evaluate(text, component, api_key, model, chunk_state=None, checkpoint=None):
-    """Змістові критерії: кожний фрагмент перевіряється рівно один раз після збереження.
+    """Перевірка малими запитами (не більше 3 критеріїв).
 
-    Gemini використовується першим; Gemma 4 — лише резерв для тексту. Цитати перевіряються локально. Результати
-    зберігаються після кожного успішного фрагмента, а не тільки після всього DOCX.
+    Кожна підтверджена група негайно зберігається; старі завершені
+    контрольні точки формату `0`, `1`, ... залишаються сумісними.
     """
     names = CRITERIA[component]
-    chunks = _split_review_text(text)
+    chunks = _split_review_text(text, max_chars=TEXT_CHUNK_CHARS)
     if not chunks:
         return {name: 'Не підтверджено' for name in names}
     if chunk_state is None:
         chunk_state = {}
-    question = [dict(criterion=x, meaning=DEFINITIONS[x]) for x in names]
+    # Запитуємо максимум три критерії: довгі JSON-відповіді free-router
+    # часто закінчувалися на finish_reason=length.
+    groups = [names[i:i+3] for i in range(0, len(names), 3)]
     for index, chunk in enumerate(chunks):
-        chunk_key = str(index)
-        if chunk_key in chunk_state:
+        digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()
+        legacy = chunk_state.get(str(index))
+        if legacy and legacy.get('hash') == digest:
             continue
-        prompt = (
-            'Перевір тільки наведений ФРАГМЕНТ документа за критеріями. '
-            'Це частина документа: відсутність елемента у фрагменті НЕ означає '
-            'відсутність у цілому документі. Не домислюй. '
-            'Поверни лише JSON {"items":[{"criterion":"...","present":true,'
-            '"evidence":["дослівна цитата"]}]}. Для відсутніх доказів present=false '
-            'і evidence=[]. Для типів завдань і рівнів складності наведи до 3 '
-            'РІЗНИХ прикладів, якщо вони є, без вигадок. '
-            'Цитати мають бути точними підрядками ФРАГМЕНТА. '
-            'Критерії: ' + json.dumps(question, ensure_ascii=False) +
-            '\nФРАГМЕНТ:\n' + chunk
-        )
-        parsed = _gemini_json([{'text': prompt}], api_key, model, expected='text')
-        verified = {}
-        for item in parsed.get('items', []):
-            if not isinstance(item, dict) or item.get('present') is not True:
+        for group_index, group in enumerate(groups):
+            chunk_key = f'{index}:g{group_index}'
+            saved = chunk_state.get(chunk_key)
+            if saved and saved.get('hash') == digest:
                 continue
-            name = item.get('criterion')
-            if name not in names:
-                continue
-            evidence = item.get('evidence') or []
-            quotes = [x for x in evidence if isinstance(x, str) and _check_evidence(chunk, x)]
-            if quotes:
-                verified[name] = list(dict.fromkeys(quotes))[:4]
-        chunk_state[chunk_key] = {
-            'quotes': verified,
-            'model': st.session_state.get('_tot_last_success_model', model),
-            'hash': hashlib.sha256(chunk.encode('utf-8')).hexdigest(),
-        }
-        if checkpoint:
-            checkpoint()
+            question = [dict(criterion=k, meaning=DEFINITIONS[k]) for k in group]
+            prompt = (
+                'Проаналізуй фрагмент навчального матеріалу. Перевір лише ТРИ '
+                'або менше перелічених критеріїв. Для кожного поверни одну коротку '
+                'дослівну цитату, що ПІДТВЕРДЖУЄ відповідність; якщо доказу немає, '
+                'present=false та evidence=[]. Для різних типів завдань/складності '
+                'можна 2-3 короткі різні цитати. Нічого не вигадуй. '
+                'Дай ЛИШЕ компактний JSON виду '
+                '{"items":[{"criterion":"точна назва","present":true,'
+                '"evidence":["цитата"]}]}. Не переписуй документ. '
+                'Це фрагмент, тому відсутність доказу тут не доводить '
+                'відсутність у всьому файлі. '
+                'КРИТЕРІЇ: ' + json.dumps(question, ensure_ascii=False) +
+                '\nФРАГМЕНТ:\n' + chunk
+            )
+            parsed = _gemini_json([{'text': prompt}], api_key, model, expected='text')
+            verified = {}
+            for item in parsed.get('items', []):
+                if not isinstance(item, dict) or item.get('present') is not True:
+                    continue
+                name = item.get('criterion')
+                if name not in group:
+                    continue
+                evidence = item.get('evidence') or []
+                quotes = [x for x in evidence if isinstance(x, str) and _check_evidence(chunk, x)]
+                if quotes:
+                    verified[name] = list(dict.fromkeys(quotes))[:4]
+            chunk_state[chunk_key] = {
+                'quotes': verified,
+                'model': st.session_state.get('_tot_last_success_model', model),
+                'hash': digest,
+            }
+            if checkpoint:
+                checkpoint()
     all_quotes = {name: set() for name in names}
     for index, chunk in enumerate(chunks):
-        saved = chunk_state.get(str(index), {})
-        if saved.get('hash') != hashlib.sha256(chunk.encode('utf-8')).hexdigest():
-            raise GeminiOutputError('Змінився вміст фрагмента: перевірка неповна.')
-        for name, quotes in saved.get('quotes', {}).items():
-            if name in all_quotes:
-                all_quotes[name].update(x for x in quotes if _check_evidence(text, x))
+        digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()
+        legacy = chunk_state.get(str(index))
+        if legacy and legacy.get('hash') == digest:
+            records = [legacy]
+        else:
+            records = [chunk_state.get(f'{index}:g{gi}') for gi in range(len(groups))]
+            if any(not r or r.get('hash') != digest for r in records):
+                raise GeminiOutputError('Частину перевірки збережено; інші групи критеріїв залишаються в черзі.')
+        for saved in records:
+            for name, quotes in saved.get('quotes', {}).items():
+                if name in all_quotes:
+                    all_quotes[name].update(x for x in quotes if _check_evidence(text, x))
     return {
         name: ('Так' if len(all_quotes[name]) >=
                (2 if name in ('Типи завдань', 'Рівні складності') else 1)
                else 'Не підтверджено') for name in names
     }
-
-
-
-class SlideRenderingError(RuntimeError):
-    """Технічна неможливість візуалізувати слайди, НЕ порушення ТЗ."""
-
 
 def _slide_pdf(raw, name):
     """PDF повертаємо як є; PPTX перетворюємо з діагностикою LibreOffice."""
@@ -532,9 +543,10 @@ def _external_json_fallback(parts, expected):
                     'model': candidate,
                     'messages': messages,
                     'temperature': 0,
-                    'max_tokens': 6000 if expected == 'text' else 4000,
+                    'max_tokens': 2500 if expected == 'text' else 2000,
                     # Avoid wasting the whole output budget on hidden reasoning.
                     'reasoning': {'enabled': False},
+                    'response_format': {'type': 'json_object'},
                 }
                 try:
                     response = client.post('https://openrouter.ai/api/v1/chat/completions',
@@ -593,11 +605,13 @@ def _external_json_fallback(parts, expected):
                     errors.append(f'{served_model}: немає supports_lesson')
                     continue
                 st.session_state['_tot_last_success_model'] = 'OpenRouter: ' + served_model
+                st.session_state['_tot_external_last_status'] = 'success: ' + served_model
                 st.session_state['_tot_external_last_error'] = ''
                 return data
     except (ValueError, KeyError, TypeError) as exc:
         errors.append('OpenRouter: ' + type(exc).__name__)
     st.session_state['_tot_external_last_error'] = '; '.join(errors)[-500:] or 'OpenRouter не повернув результат.'
+    st.session_state['_tot_external_last_status'] = 'failed: ' + str(st.session_state['_tot_external_last_error'])[:180]
     return None
 
 def _gemini_json(parts, api_key, model, expected=None):
@@ -785,7 +799,7 @@ def _gemini_json(parts, api_key, model, expected=None):
     if detail:
         tried.append('OpenRouter: ' + str(detail)[:230])
     raise GeminiTransientError(
-        'Доступні моделі не опрацювали запит; збережено вже виконане. '
+        'Моделі не повернули валідного структурованого результату; успішні частини збережено. '
         + '; '.join(tried))
 
 
@@ -794,18 +808,18 @@ def _teacher_key_points(text, api_key, model):
     if not text.strip():
         return []
     prompt = (
-        'Знайди до 8 конкретних ключових змістових моментів ЦЬОГО уроку, '
+        'Знайди до 5 конкретних ключових змістових моментів ЦЬОГО уроку, '
         'які можна співвіднести із презентацією. Не вигадуй тем чи результатів. '
         'Для кожного поверни label (до 90 символів) та quote — дослівний '
         'фрагмент з конспекту довжиною щонайменше 12 символів, що доводить label. '
         'Не додавати моментів без дослівного доказу. '
         'JSON: {"points":[{"label":"...","quote":"..."}]}\nКОНСПЕКТ:\n'
-        + text[:16000]
+        + text[:6500]
     )
     data = _gemini_json([{'text': prompt}], api_key, model, expected='points')
     candidates = data.get('points', []) if isinstance(data, dict) else []
     points = []
-    for point in candidates[:8]:
+    for point in candidates[:5]:
         if not isinstance(point, dict):
             continue
         quote = str(point.get('quote', ''))
