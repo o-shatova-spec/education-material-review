@@ -322,31 +322,68 @@ def _gemini_evaluate(text, component, api_key, model):
 
 
 
-def _slide_pdf(raw, name):
-    """Отримати PDF слайдів: для PDF — як є, для PPTX — через LibreOffice.
+class SlideRenderingError(RuntimeError):
+    """Технічна неможливість візуалізувати слайди, НЕ порушення ТЗ."""
 
-    Не підмінюємо конвертацію відображенням лише тексту слайда.
-    """
+
+def _slide_pdf(raw, name):
+    """PDF повертаємо як є; PPTX перетворюємо з діагностикою LibreOffice."""
     if name.lower().endswith('.pdf'):
         return raw
     if not name.lower().endswith('.pptx'):
-        raise ValueError('Для візуальної перевірки потрібен PPTX або PDF.')
+        raise SlideRenderingError('Формат не підтримується для візуалізації.')
     with tempfile.TemporaryDirectory(prefix='tot_slides_') as tmp:
         input_file = os.path.join(tmp, 'presentation.pptx')
         output_dir = os.path.join(tmp, 'converted')
         os.mkdir(output_dir)
         with open(input_file, 'wb') as file:
             file.write(raw)
-        result = subprocess.run(
-            ['libreoffice', '-env:UserInstallation=file://' + os.path.join(tmp, 'lo_profile'),
-             '--headless', '--convert-to', 'pdf', '--outdir', output_dir, input_file],
-            capture_output=True, text=True, timeout=90, check=False,
-        )
+        try:
+            result = subprocess.run(
+                ['libreoffice', '-env:UserInstallation=file://' + os.path.join(tmp, 'lo_profile'),
+                 '--headless', '--convert-to', 'pdf', '--outdir', output_dir, input_file],
+                capture_output=True, text=True, timeout=90, check=False,
+            )
+        except FileNotFoundError as exc:
+            raise SlideRenderingError('LibreOffice не встановлено на сервері.') from exc
+        except subprocess.TimeoutExpired as exc:
+            raise SlideRenderingError('Перетворення PPTX перевищило 90 секунд.') from exc
         outfile = os.path.join(output_dir, 'presentation.pdf')
         if result.returncode != 0 or not os.path.isfile(outfile):
-            raise RuntimeError('Не вдалося візуалізувати PPTX через LibreOffice.')
+            details = (result.stderr or result.stdout or '').strip().replace('\n', ' ')[:240]
+            raise SlideRenderingError(
+                'LibreOffice не створив PDF (код ' + str(result.returncode) + '). ' + details
+            )
         with open(outfile, 'rb') as file:
-            return file.read()
+            pdf_raw = file.read()
+        try:
+            with pymupdf.open(stream=pdf_raw, filetype='pdf') as pdf:
+                if not len(pdf):
+                    raise ValueError('Порожній PDF')
+        except Exception as exc:
+            raise SlideRenderingError('LibreOffice створив некоректний PDF.') from exc
+        return pdf_raw
+
+
+def _matching_pdf_presentation(options, original_name, pptx_slides):
+    """Повертає PDF-версію того ж уроку лише за однозначної структурної відповідності.
+
+    Мінімум: один PDF кандидат, та сама кількість сторінок і формат усіх сторінок 16:9.
+    Якщо є декілька PDF, вимагаємо збігу очищених базових назв.
+    """
+    pdf_options = [(name, data, raw) for name, data, raw in options
+                   if name.lower().endswith('.pdf')]
+    if not pdf_options or not isinstance(pptx_slides, int):
+        return None
+    valid = [(name, data, raw) for name, data, raw in pdf_options
+             if data.get('pages') == pptx_slides and
+             data.get('pdf_confidence') == 'Умовно']
+    if len(valid) == 1 and len(pdf_options) == 1:
+        return valid[0]
+    stem = PurePosixPath(original_name).stem.lower().replace('_', ' ').replace('-', ' ').strip()
+    exact = [item for item in valid if
+             PurePosixPath(item[0]).stem.lower().replace('_', ' ').replace('-', ' ').strip() == stem]
+    return exact[0] if len(exact) == 1 else None
 
 
 def _gemini_json(parts, api_key, model):
@@ -411,6 +448,8 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
     state = state if state is not None else {}
     if not teacher_text.strip():
         return '?', '?', ['Не знайдено тексту конспекту для порівняння.']
+    # Не витрачаємо Gemini на ключові моменти, якщо презентацію не вдалось візуалізувати.
+    pdf_raw = _slide_pdf(raw, filename)
     points = state.get('points')
     if points is None:
         points = _teacher_key_points(teacher_text, api_key, model)
@@ -419,7 +458,6 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
             checkpoint()
     if not points:
         return '?', '?', ['Ключові моменти конспекту не підтверджені цитатами.']
-    pdf_raw = _slide_pdf(raw, filename)
     batches = _render_slide_batches(pdf_raw)
     items = [{'point_id': i + 1, 'label': p['label']} for i, p in enumerate(points)]
     batch_results = state.setdefault('batches', {})
@@ -814,9 +852,32 @@ def render_tot_tz_review():
                                         hashlib.sha256(teacher_text.encode('utf-8')).hexdigest()
                                         ).encode('utf-8')).hexdigest()
                                     vstate = state.setdefault('visual', {}).setdefault(visual_key, {})
-                                    visual, purpose, evidence = _verify_visuals(
-                                        fname, raw, teacher_text, subject.strip(), grade,
-                                        ai_key, ai_model, state=vstate, checkpoint=persist)
+                                    # PPTX: спершу беремо PDF-версію ТОГО САМОГО уроку.
+                                    # Число слайдів/16:9 у таблиці лишається виміряним з PPTX.
+                                    # PDF — тільки джерело зображень для візуальної перевірки.
+                                    visual_name, visual_raw = fname, raw
+                                    if fname.lower().endswith('.pptx'):
+                                        pdf_pair = _matching_pdf_presentation(
+                                            options, fname, parsed.get('slides'))
+                                        if pdf_pair:
+                                            visual_name, _, visual_raw = pdf_pair
+                                            state.setdefault('notes', []).append(
+                                                f'Урок {lesson}: візуальну перевірку презентації '
+                                                f'проведено за PDF «{PurePosixPath(visual_name).name}»; '
+                                                'число слайдів установлено за PPTX. '
+                                                'Тотожність змісту двох версій автоматично не доведена.')
+                                    try:
+                                        visual, purpose, evidence = _verify_visuals(
+                                            visual_name, visual_raw, teacher_text, subject.strip(), grade,
+                                            ai_key, ai_model, state=vstate, checkpoint=persist)
+                                    except SlideRenderingError as exc:
+                                        # Пошкодження/збій LibreOffice не перериває інші уроки.
+                                        # Не видаємо технічну помилку за невідповідність ТЗ.
+                                        visual, purpose = '?', '?'
+                                        evidence = [
+                                            'Візуальний аналіз НЕ виконано: ' + str(exc),
+                                            'Підрахунок слайдів PPTX і перевірка 16:9 залишаються чинними.'
+                                        ]
                                     row['Візуалізація ключових моментів'] = visual
                                     row['Підтримка заняття / відеоуроку'] = purpose
                                     state.setdefault('notes', []).extend(
