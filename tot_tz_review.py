@@ -46,7 +46,7 @@ BACKUP_MODEL_DEFAULT = 'gemini-3.5-flash-lite'
 THIRD_MODEL_DEFAULT = 'gemini-3.8-flash'  # тільки для зображень/як резерв
 GEMMA_TEXT_MODELS = ('gemma-4-26b-a4b-it', 'gemma-4-31b-it')
 # Gemma 4 supports image inputs in its model specification. API availability is checked per call.
-TEXT_CHUNK_CHARS = 5500
+TEXT_CHUNK_CHARS = 3000
 
 CRITERIA = {
     'teacher': [
@@ -470,6 +470,84 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
     return exact[0] if len(exact) == 1 else None
 
 
+
+
+def _external_json_fallback(parts, expected):
+    """Optional independent provider, explicitly enabled in Streamlit Secrets.
+
+    Never silently transmit educational content to a different service.
+    Returns None when external processing has not been authorized/configured.
+    """
+    if not st.secrets.get('OPENROUTER_ENABLED', False):
+        return None
+    api_key = str(st.secrets.get('OPENROUTER_API_KEY', '')).strip()
+    if not api_key:
+        return None
+    has_images = any('inline_data' in part for part in parts)
+    model_setting = 'OPENROUTER_VISION_MODEL' if has_images else 'OPENROUTER_TEXT_MODEL'
+    model = str(st.secrets.get(model_setting, 'openrouter/free')).strip()
+    messages = []
+    content = []
+    for part in parts:
+        if 'text' in part:
+            content.append({'type': 'text', 'text': str(part['text'])})
+        elif 'inline_data' in part:
+            data = part['inline_data']
+            mime = str(data.get('mime_type', 'image/jpeg'))
+            content.append({'type': 'image_url', 'image_url': {
+                'url': 'data:' + mime + ';base64,' + data['data']}})
+    messages.append({'role': 'user', 'content': content})
+    # The configured model must accept images for visual checks. If it does not,
+    # the response will fail and the criterion remains pending rather than fabricated.
+    request_body = {
+        'model': model,
+        'messages': messages,
+        'temperature': 0,
+        'max_tokens': 1800 if expected == 'text' else 1000,
+    }
+    try:
+        with httpx.Client(timeout=httpx.Timeout(connect=10, read=50, write=20, pool=10)) as client:
+            response = client.post('https://openrouter.ai/api/v1/chat/completions',
+                headers={'Authorization': 'Bearer ' + api_key,
+                         'Content-Type': 'application/json'}, json=request_body)
+        if response.status_code >= 400:
+            st.session_state['_tot_external_last_error'] = (
+                f'OpenRouter HTTP {response.status_code}: {response.text[:200]}')
+            return None
+        body = response.json()
+        choice = (body.get('choices') or [{}])[0]
+        answer = (choice.get('message') or {}).get('content', '')
+        if isinstance(answer, list):
+            answer = '\n'.join(x.get('text','') for x in answer if isinstance(x,dict))
+        if not isinstance(answer, str):
+            return None
+        clean = answer.strip()
+        if clean.startswith('```'):
+            clean = re.sub(r'^```(?:json)?\s*', '', clean, flags=re.I)
+            clean = re.sub(r'\s*```$', '', clean)
+        try:
+            data = json.loads(clean)
+        except json.JSONDecodeError:
+            # A few models add prose before/after an otherwise valid object.
+            start, end = clean.find('{'), clean.rfind('}')
+            if start < 0 or end <= start:
+                return None
+            data = json.loads(clean[start:end + 1])
+        if not isinstance(data, dict):
+            return None
+        if expected == 'text' and not isinstance(data.get('items'), list):
+            return None
+        if expected == 'points' and not isinstance(data.get('points'), list):
+            return None
+        if expected == 'visual' and (not isinstance(data.get('links'), list)
+                or not isinstance(data.get('supports_lesson'), bool)):
+            return None
+        st.session_state['_tot_last_success_model'] = 'OpenRouter: ' + model
+        return data
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        st.session_state['_tot_external_last_error'] = type(exc).__name__ + ': ' + str(exc)[:160]
+        return None
+
 def _gemini_json(parts, api_key, model, expected=None):
     """По одній спробі на модель: основна, резервна і третя.
 
@@ -512,7 +590,7 @@ def _gemini_json(parts, api_key, model, expected=None):
             }, 'required': ['items'],
         }
     config = {'temperature': 0, 'responseMimeType': 'application/json',
-              'maxOutputTokens': 4096}
+              'maxOutputTokens': 1600}
     if response_schema:
         config['responseSchema'] = response_schema
     body = {'contents': [{'role': 'user', 'parts': parts}],
@@ -535,7 +613,7 @@ def _gemini_json(parts, api_key, model, expected=None):
     blocked = st.session_state.setdefault('_tot_model_block_until', {})
     vision_unsupported = st.session_state.setdefault('_tot_gemma_vision_unsupported', {})
     tried = []
-    timeout = httpx.Timeout(connect=12.0, read=45.0, write=20.0, pool=10.0)
+    timeout = httpx.Timeout(connect=10.0, read=35.0, write=20.0, pool=10.0)
     with httpx.Client(timeout=timeout) as client:
         for candidate_model in choices:
             if float(blocked.get(candidate_model, 0) or 0) > now:
@@ -551,7 +629,7 @@ def _gemini_json(parts, api_key, model, expected=None):
             if is_gemma:
                 # Для Gemma 4 JSON просимо в тексті. Не передаємо responseSchema,
                 # оскільки її підтримка може відрізнятися від Gemini.
-                candidate_config = {'temperature': 0, 'maxOutputTokens': 2500}
+                candidate_config = {'temperature': 0, 'maxOutputTokens': 1500}
                 # Gemma has 16k input tokens/minute per model on the user's free tier.
                 # Slow down image requests and shrink visual payloads.
                 last = st.session_state.setdefault('_tot_gemma_last_request', {})
@@ -646,8 +724,14 @@ def _gemini_json(parts, api_key, model, expected=None):
                 continue
             st.session_state['_tot_last_success_model'] = candidate_model
             return obj
+    alternative = _external_json_fallback(parts, expected)
+    if alternative is not None:
+        return alternative
+    detail = st.session_state.get('_tot_external_last_error', '')
+    if st.secrets.get('OPENROUTER_ENABLED', False) and detail:
+        tried.append('Зовнішній резерв: ' + str(detail)[:180])
     raise GeminiTransientError(
-        'Жодна з налаштованих моделей не відповіла; технічний аналіз триває. '
+        'Доступні моделі не опрацювали запит; збережено вже виконане. '
         + '; '.join(tried))
 
 
@@ -662,7 +746,7 @@ def _teacher_key_points(text, api_key, model):
         'фрагмент з конспекту довжиною щонайменше 12 символів, що доводить label. '
         'Не додавати моментів без дослівного доказу. '
         'JSON: {"points":[{"label":"...","quote":"..."}]}\nКОНСПЕКТ:\n'
-        + text[:60000]
+        + text[:16000]
     )
     data = _gemini_json([{'text': prompt}], api_key, model, expected='points')
     candidates = data.get('points', []) if isinstance(data, dict) else []
@@ -721,7 +805,7 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
         return '?', '?', ['Ключові моменти конспекту не підтверджені цитатами.']
     # Two slides per request for a new visual run: safer for Gemma 4's lower TPM.
     # Preserve historical six-slide checkpoints without discarding completed work.
-    batches = _render_slide_batches(pdf_raw, batch_size=(6 if state.get('batches') else 2))
+    batches = _render_slide_batches(pdf_raw, batch_size=(6 if state.get('batches') else 1))
     items = [{'point_id': i + 1, 'label': p['label']} for i, p in enumerate(points)]
     batch_results = state.setdefault('batches', {})
     for batch in batches:
@@ -951,7 +1035,7 @@ def _render_tot_tables(tables, notes):
         if rows:
             df = pd.DataFrame(rows)
             st.dataframe(df.style.map(_fmt_color), hide_index=True,
-                         use_container_width=True, height=min(510, 90 + 37 * len(df)))
+                         width='stretch', height=min(510, 90 + 37 * len(df)))
     st.download_button('Завантажити три таблиці Excel',
                        data=_xlsx_bytes(tables, notes),
                        file_name='perevirka_TZ_TOT.xlsx',
@@ -961,8 +1045,74 @@ def _render_tot_tables(tables, notes):
         for note in dict.fromkeys(notes):
             st.write(note)
 
+def _diagnose_model(model, api_key):
+    """One tiny, explicitly requested API probe; never sends educational files."""
+    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}'
+    result = {'Модель': model, 'Доступ у каталозі': 'Не визначено',
+              'Генерація': 'Не запускалася', 'Пояснення': ''}
+    with httpx.Client(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
+        try:
+            meta = client.get(url, params={'key': api_key})
+        except httpx.RequestError as exc:
+            result['Пояснення'] = f'Помилка з’єднання під час перевірки каталогу: {type(exc).__name__}'
+            return result
+        result['Доступ у каталозі'] = f'HTTP {meta.status_code}'
+        if meta.status_code != 200:
+            try:
+                error = meta.json().get('error', {})
+                result['Пояснення'] = str(error.get('message', ''))[:350]
+            except (ValueError, TypeError, AttributeError):
+                pass
+            return result
+        body = {'contents': [{'role': 'user', 'parts': [{'text': 'Відповідай одним словом: ТАК'}]}],
+                'generationConfig': {'maxOutputTokens': 100, 'temperature': 0}}
+        try:
+            response = client.post(url + ':generateContent', params={'key': api_key},
+                                   json=body, timeout=httpx.Timeout(65.0, connect=8.0))
+        except httpx.TimeoutException as exc:
+            result['Генерація'] = 'Тайм-аут'
+            result['Пояснення'] = f'{type(exc).__name__}: модель не відповіла за відведений час'
+            return result
+        except httpx.RequestError as exc:
+            result['Генерація'] = 'Мережева помилка'
+            result['Пояснення'] = type(exc).__name__
+            return result
+        result['Генерація'] = f'HTTP {response.status_code}'
+        if response.status_code == 200:
+            result['Пояснення'] = 'Короткий запит виконано. Це не гарантує обробку великих файлів.'
+        else:
+            try:
+                error = response.json().get('error', {})
+                result['Пояснення'] = (str(error.get('status', '')) + ': ' +
+                                       str(error.get('message', '')))[:500]
+            except (ValueError, TypeError, AttributeError):
+                result['Пояснення'] = response.text[:200]
+            retry_after = response.headers.get('Retry-After')
+            if retry_after:
+                result['Пояснення'] += f' | Retry-After: {retry_after}'
+    return result
+
+
 def render_tot_tz_review():
     st.title('Перевірка ТЗ для ТОТ')
+    if st.secrets.get('OPENROUTER_ENABLED', False):
+        st.caption('Резервний провайдер OpenRouter увімкнено: викликається тільки після недоступності Google AI.')
+    else:
+        st.caption('Резервний провайдер вимкнено. Матеріали передаються лише до Google AI.')
+    with st.expander('Діагностика доступності моделей (без навчальних файлів)'):
+        st.caption('Одна коротка перевірка вибраної моделі. Кожне натискання витрачає один API-запит, якщо модель доступна.')
+        diag_models = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite',
+                       'gemini-3.8-flash', 'gemma-4-26b-a4b-it', 'gemma-4-31b-it']
+        diag_model = st.selectbox('Модель для тесту', diag_models, key='tot_diag_model')
+        if st.button('Перевірити цю модель', key='tot_diag_button'):
+            diag_key = st.secrets.get('GEMINI_API_KEY', '')
+            if not diag_key:
+                st.error('GEMINI_API_KEY не налаштовано у Streamlit Secrets.')
+            else:
+                with st.spinner('Виконую короткий тест API'):
+                    st.session_state['tot_diagnostic_result'] = _diagnose_model(diag_model, diag_key)
+        if 'tot_diagnostic_result' in st.session_state:
+            st.json(st.session_state['tot_diagnostic_result'])
     st.caption('Пункт 3.2 · завантаження папками або ZIP · три таблиці · один рядок на урок')
     st.warning('Для змістової перевірки текст файлів передається до Gemini API. Не завантажуйте матеріали без дозволу на таке передавання.')
     subject = st.text_input('Навчальний предмет', key='tot_subject')
