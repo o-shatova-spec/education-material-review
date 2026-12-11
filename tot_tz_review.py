@@ -41,12 +41,7 @@ MAX_ARCHIVE_BYTES = 110 * 1024 * 1024
 MIN_SLIDES = 10
 MIN_WORKSHEET_PAGES = 1
 CHECKPOINT_VERSION = 3
-LESSONS_PER_CLICK = 1000  # Усі уроки за запуск; контрольні точки після компонентів
-BACKUP_MODEL_DEFAULT = 'gemini-3.5-flash-lite'
-THIRD_MODEL_DEFAULT = 'gemini-3.8-flash'  # тільки для зображень/як резерв
-GEMMA_TEXT_MODELS = ('gemma-4-26b-a4b-it', 'gemma-4-31b-it')
-# Gemma 4 supports image inputs in its model specification. API availability is checked per call.
-TEXT_CHUNK_CHARS = 3000
+LESSONS_PER_CLICK = 2
 
 CRITERIA = {
     'teacher': [
@@ -304,10 +299,6 @@ class GeminiTransientError(RuntimeError):
     """Temporary Gemini/network failure. Leave this component pending for a later run."""
 
 
-class SlideRenderingError(RuntimeError):
-    """Slide conversion failed; do not mark the presentation as compliant or noncompliant."""
-
-
 
 def _parse_gemini_response(response):
     candidates = response.get('candidates') or []
@@ -339,91 +330,55 @@ def _check_evidence(fulltext, quote):
     return len(q) >= 12 and q in norm(fulltext)
 
 
-def _split_review_text(text, max_chars=TEXT_CHUNK_CHARS):
-    """Детерміновані частини без втрати символів, щоб не перевищувати Gemma TPM."""
-    if not text:
-        return []
-    return [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
+def _gemini_evaluate(text, component, api_key, model):
+    """Жорсткий контракт: лише буквальні цитати з вхідного документа.
 
-
-def _gemini_evaluate(text, component, api_key, model, chunk_state=None, checkpoint=None):
-    """Перевірка малими запитами (не більше 3 критеріїв).
-
-    Кожна підтверджена група негайно зберігається; старі завершені
-    контрольні точки формату `0`, `1`, ... залишаються сумісними.
+    Кожен критерій має хоча б 1 доказовий фрагмент; багатотипність/рівні — 2.
+    Непідтверджений результат НЕ перетворюється на «Так».
     """
     names = CRITERIA[component]
-    chunks = _split_review_text(text, max_chars=TEXT_CHUNK_CHARS)
-    if not chunks:
+    # Не надсилаємо весь пакет одним запитом, щоб не змішувати уроки.
+    question = [dict(criterion=x, meaning=DEFINITIONS[x]) for x in names]
+    prompt = (
+        'Перевір ЛИШЕ наявність змістових елементів згідно з визначенням. '
+        'ЖОДНИХ припущень, додавання фактів або переказу замість цитат. '
+        'Для кожного критерію поверни item з полями criterion, present (boolean), '
+        'evidence (масив буквальних цитат підряд із тексту нижче). '
+        'Якщо не можеш підтвердити критерію дослівними цитатами, present=false і evidence=[]. '
+        'Для «Типи завдань» і «Рівні складності» надай не менше ДВОХ різних прикладів. '
+        'Заголовок сам по собі не є доказом реалізації змісту. '
+        'Не додавай інших критеріїв. Поверни тільки JSON об’єкт {"items":[...]}.'
+        '\nКРИТЕРІЇ:\n' + json.dumps(question, ensure_ascii=False) +
+        '\nТЕКСТ ДОКУМЕНТА:\n' + text[:70000]
+    )
+    try:
+        parsed = _gemini_json([{'text': prompt}], api_key, model, expected='text')
+        incoming = parsed.get('items', [])
+    except GeminiOutputError:
+        # The model failed to format output; do not mislabel any criterion as a failure.
         return {name: 'Не підтверджено' for name in names}
-    if chunk_state is None:
-        chunk_state = {}
-    # Запитуємо максимум три критерії: довгі JSON-відповіді free-router
-    # часто закінчувалися на finish_reason=length.
-    groups = [names[i:i+3] for i in range(0, len(names), 3)]
-    for index, chunk in enumerate(chunks):
-        digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()
-        legacy = chunk_state.get(str(index))
-        if legacy and legacy.get('hash') == digest:
+    result = {name: 'Не підтверджено' for name in names}
+    for item in incoming:
+        if not isinstance(item, dict):
             continue
-        for group_index, group in enumerate(groups):
-            chunk_key = f'{index}:g{group_index}'
-            saved = chunk_state.get(chunk_key)
-            if saved and saved.get('hash') == digest:
-                continue
-            question = [dict(criterion=k, meaning=DEFINITIONS[k]) for k in group]
-            prompt = (
-                'Проаналізуй фрагмент навчального матеріалу. Перевір лише ТРИ '
-                'або менше перелічених критеріїв. Для кожного поверни одну коротку '
-                'дослівну цитату, що ПІДТВЕРДЖУЄ відповідність; якщо доказу немає, '
-                'present=false та evidence=[]. Для різних типів завдань/складності '
-                'можна 2-3 короткі різні цитати. Нічого не вигадуй. '
-                'Дай ЛИШЕ компактний JSON виду '
-                '{"items":[{"criterion":"точна назва","present":true,'
-                '"evidence":["цитата"]}]}. Не переписуй документ. '
-                'Це фрагмент, тому відсутність доказу тут не доводить '
-                'відсутність у всьому файлі. '
-                'КРИТЕРІЇ: ' + json.dumps(question, ensure_ascii=False) +
-                '\nФРАГМЕНТ:\n' + chunk
-            )
-            parsed = _gemini_json([{'text': prompt}], api_key, model, expected='text')
-            verified = {}
-            for item in parsed.get('items', []):
-                if not isinstance(item, dict) or item.get('present') is not True:
-                    continue
-                name = item.get('criterion')
-                if name not in group:
-                    continue
-                evidence = item.get('evidence') or []
-                quotes = [x for x in evidence if isinstance(x, str) and _check_evidence(chunk, x)]
-                if quotes:
-                    verified[name] = list(dict.fromkeys(quotes))[:4]
-            chunk_state[chunk_key] = {
-                'quotes': verified,
-                'model': st.session_state.get('_tot_last_success_model', model),
-                'hash': digest,
-            }
-            if checkpoint:
-                checkpoint()
-    all_quotes = {name: set() for name in names}
-    for index, chunk in enumerate(chunks):
-        digest = hashlib.sha256(chunk.encode('utf-8')).hexdigest()
-        legacy = chunk_state.get(str(index))
-        if legacy and legacy.get('hash') == digest:
-            records = [legacy]
-        else:
-            records = [chunk_state.get(f'{index}:g{gi}') for gi in range(len(groups))]
-            if any(not r or r.get('hash') != digest for r in records):
-                raise GeminiOutputError('Частину перевірки збережено; інші групи критеріїв залишаються в черзі.')
-        for saved in records:
-            for name, quotes in saved.get('quotes', {}).items():
-                if name in all_quotes:
-                    all_quotes[name].update(x for x in quotes if _check_evidence(text, x))
-    return {
-        name: ('Так' if len(all_quotes[name]) >=
-               (2 if name in ('Типи завдань', 'Рівні складності') else 1)
-               else 'Не підтверджено') for name in names
-    }
+        name = item.get('criterion')
+        if name not in result or item.get('present') is not True:
+            continue
+        evidence = item.get('evidence')
+        if not isinstance(evidence, list):
+            continue
+        min_examples = 2 if name in ('Типи завдань', 'Рівні складності') else 1
+        quotes = [x for x in evidence if isinstance(x, str) and _check_evidence(text, x)]
+        if len(set(quotes)) >= min_examples:
+            result[name] = 'Так'
+    return result
+
+
+
+
+class SlideRenderingError(RuntimeError):
+    """Технічна неможливість візуалізувати слайди, НЕ порушення ТЗ."""
+
 
 def _slide_pdf(raw, name):
     """PDF повертаємо як є; PPTX перетворюємо з діагностикою LibreOffice."""
@@ -485,228 +440,8 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
     return exact[0] if len(exact) == 1 else None
 
 
-
-
-def _external_json_fallback(parts, expected):
-    """OpenRouter: спочатку маршрутизатор, потім запасна текстова модель.
-
-    Не вимикаємо reasoning для моделей, де воно обов'язкове.
-    Приймаємо лише структуровані відповіді; цитати згодом звіряються
-    дослівно з оригінальним документом у _gemini_evaluate.
-    """
-    st.session_state.pop('_tot_external_last_error', None)
-    # OpenRouter free-model daily quota is account-wide, not per model.
-    # Once it returns free-models-per-day, stop all calls for this session.
-    if st.session_state.get('_tot_openrouter_daily_exhausted'):
-        st.session_state['_tot_external_last_error'] = (
-            'OpenRouter: денний ліміт безкоштовних запитів вичерпано; ' 
-            'повторні виклики цього запуску не виконуються.')
-        return None
-    enabled = st.secrets.get('OPENROUTER_ENABLED', False)
-    if isinstance(enabled, str):
-        enabled = enabled.strip().lower() in ('true', '1', 'yes', 'on')
-    if not enabled:
-        st.session_state['_tot_external_last_error'] = (
-            'OpenRouter вимкнено: OPENROUTER_ENABLED має бути true на верхньому рівні Secrets.')
-        return None
-    api_key = str(st.secrets.get('OPENROUTER_API_KEY', '')).strip()
-    if not api_key:
-        st.session_state['_tot_external_last_error'] = (
-            'Немає OPENROUTER_API_KEY на верхньому рівні Streamlit Secrets.')
-        return None
-
-    has_images = any('inline_data' in part for part in parts)
-    setting = 'OPENROUTER_VISION_MODEL' if has_images else 'OPENROUTER_TEXT_MODEL'
-    model = str(st.secrets.get(setting, 'openrouter/free')).strip() or 'openrouter/free'
-    content = []
-    for part in parts:
-        if 'text' in part:
-            content.append({'type': 'text', 'text': str(part['text'])})
-        elif 'inline_data' in part:
-            img = part['inline_data']
-            content.append({'type': 'image_url', 'image_url': {
-                'url': 'data:' + str(img.get('mime_type', 'image/jpeg')) + ';base64,' + img['data']}})
-
-    schema_hint = {
-        'text': '{"items":[{"criterion":"Назва критерію","present":true,"evidence":["дослівна цитата"]}]}',
-        'points': '{"points":[{"label":"назва","quote":"цитата"}]}',
-        'visual': '{"links":[{"point_id":1,"slide":1,"evidence":"видимий зміст","kind":"схема"}],"supports_lesson":true}',
-    }.get(expected, '{}')
-    messages = [
-        {'role': 'system', 'content':
-            'Перевіряй навчальні матеріали. Поверни ТІЛЬКИ JSON-об’єкт, '
-            'без Markdown, без пояснень і вступу. Формат відповіді: ' + schema_hint + '. '
-            'Для відсутнього доказу використовуй present=false, evidence=[]. '
-            'Не вигадуй і не перефразовуй цитати; не переписуй весь документ.'},
-        {'role': 'user', 'content': content},
-    ]
-    required = {'text': 'items', 'points': 'points', 'visual': 'links'}
-    selected = [model]
-    if not has_images and model == 'openrouter/free':
-        selected.append('recursive/flint-v1.1:free')
-    selected = list(dict.fromkeys(selected))
-    errors = []
-
-    def parse_json(answer):
-        if isinstance(answer, list):
-            answer = '\n'.join(x.get('text', '') for x in answer if isinstance(x, dict))
-        if not isinstance(answer, str) or not answer.strip():
-            return None
-        clean = re.sub(r'^```(?:json)?\s*', '', answer.strip(), flags=re.I)
-        clean = re.sub(r'\s*```$', '', clean)
-        try:
-            return json.loads(clean)
-        except (json.JSONDecodeError, ValueError):
-            first, last = clean.find('{'), clean.rfind('}')
-            if first >= 0 and last > first:
-                try:
-                    return json.loads(clean[first:last + 1])
-                except (json.JSONDecodeError, ValueError):
-                    pass
-            first, last = clean.find('['), clean.rfind(']')
-            if first >= 0 and last > first:
-                try:
-                    return json.loads(clean[first:last + 1])
-                except (json.JSONDecodeError, ValueError):
-                    pass
-        return None
-
-    def normalize(data):
-        """Дозволяємо поширені варіанти JSON, без вигадування відсутніх полів."""
-        field = required.get(expected)
-        if isinstance(data, list):
-            data = {field: data}
-        if not isinstance(data, dict):
-            return None
-        if field and not isinstance(data.get(field), list):
-            for alternate in ('result', 'results', 'data', 'response', 'criteria', 'checks', 'evaluation'):
-                candidate = data.get(alternate)
-                if isinstance(candidate, list):
-                    data = {**data, field: candidate}
-                    break
-                if isinstance(candidate, dict) and isinstance(candidate.get(field), list):
-                    data = {**data, field: candidate[field]}
-                    break
-        # Деякі моделі повертають перелік без обгортки items або іншою назвою.
-        if expected == 'text' and not isinstance(data.get('items'), list):
-            candidate = []
-            for criterion, result in data.items():
-                if not isinstance(result, dict) or 'evidence' not in result:
-                    continue
-                evidence = result.get('evidence')
-                candidate.append({'criterion': criterion,
-                                  'present': result.get('present') is True,
-                                  'evidence': evidence if isinstance(evidence, list) else []})
-            if candidate:
-                data['items'] = candidate
-        if field and not isinstance(data.get(field), list):
-            return None
-        if expected == 'visual' and not isinstance(data.get('supports_lesson'), bool):
-            return None
-        if expected == 'text':
-            entries = []
-            for item in data['items']:
-                if not isinstance(item, dict):
-                    continue
-                criterion = item.get('criterion') or item.get('name')
-                evidence = item.get('evidence') or item.get('quotes') or []
-                if isinstance(evidence, str):
-                    evidence = [evidence]
-                if criterion and isinstance(evidence, list):
-                    entries.append({'criterion': str(criterion),
-                                    'present': item.get('present') is True,
-                                    'evidence': [q for q in evidence if isinstance(q, str)]})
-            if not entries:
-                return None
-            data['items'] = entries
-        return data
-
-    try:
-        with httpx.Client(timeout=httpx.Timeout(connect=12, read=90, write=30, pool=10)) as client:
-            for candidate in selected:
-                if st.session_state.get('_tot_openrouter_daily_exhausted'):
-                    break
-                flint = candidate.startswith('recursive/flint-')
-                request_body = {
-                    'model': candidate,
-                    'messages': messages,
-                    'temperature': 0,
-                    'max_tokens': 3200 if flint else (2400 if expected == 'text' else 2000),
-                    'response_format': {'type': 'json_object'},
-                }
-                # Flint requires reasoning. Do NOT include reasoning.enabled=false.
-                # For openrouter/free the routed provider may differ: omit this
-                # parameter so the router can select its supported defaults.
-                if flint:
-                    request_body['reasoning'] = {'enabled': True}
-                for attempt in range(2):
-                    try:
-                        response = client.post(
-                            'https://openrouter.ai/api/v1/chat/completions',
-                            headers={'Authorization': 'Bearer ' + api_key,
-                                     'Content-Type': 'application/json',
-                                     'HTTP-Referer': 'https://education-material-review.streamlit.app',
-                                     'X-Title': 'Education Material Review'},
-                            json=request_body)
-                    except httpx.HTTPError as exc:
-                        errors.append(candidate + ': ' + type(exc).__name__)
-                        break
-                    if response.status_code >= 400:
-                        try:
-                            description = str(response.json().get('error', {}).get('message', ''))[:180]
-                        except (ValueError, AttributeError, TypeError):
-                            description = ''
-                        if response.status_code == 400 and attempt == 0:
-                            # The free model may reject response_format JSON mode.
-                            if 'reasoning' in description.lower() and 'mandatory' in description.lower():
-                                request_body['reasoning'] = {'enabled': True}
-                                continue
-                            if 'response_format' in description.lower() or 'json_object' in description.lower():
-                                request_body.pop('response_format', None)
-                                continue
-                        if response.status_code == 429 and re.search(
-                            r'free.models.per.day|requests.per.day|daily.*limit', description, re.I
-                        ):
-                            st.session_state['_tot_openrouter_daily_exhausted'] = True
-                            errors.append('OpenRouter: HTTP 429 — денний ліміт безкоштовних моделей ' 
-                                          'вичерпано; нових запитів у цьому запуску не буде.')
-                            break
-                        errors.append(f'{candidate}: HTTP {response.status_code} {description}')
-                        break
-                    try:
-                        body = response.json()
-                    except ValueError:
-                        errors.append(candidate + ': відповідь API не є JSON')
-                        break
-                    choices = body.get('choices') or []
-                    if not choices:
-                        errors.append(candidate + ': порожній список відповідей')
-                        break
-                    choice = choices[0]
-                    answer = (choice.get('message') or {}).get('content') or ''
-                    reason = str(choice.get('finish_reason') or '')
-                    served = str(body.get('model') or candidate)
-                    data = normalize(parse_json(answer))
-                    if data is None:
-                        errors.append(f'{served}: некоректна схема JSON або немає списку '
-                                      f'{required.get(expected)} (finish_reason={reason})')
-                        break
-                    st.session_state['_tot_last_success_model'] = 'OpenRouter: ' + served
-                    st.session_state['_tot_external_last_status'] = 'success: ' + served
-                    st.session_state['_tot_external_last_error'] = ''
-                    return data
-    except (ValueError, KeyError, TypeError) as exc:
-        errors.append('OpenRouter: ' + type(exc).__name__)
-    st.session_state['_tot_external_last_error'] = '; '.join(errors)[-550:] or 'OpenRouter не повернув результат.'
-    st.session_state['_tot_external_last_status'] = 'failed: ' + str(st.session_state['_tot_external_last_error'])[:180]
-    return None
-
 def _gemini_json(parts, api_key, model, expected=None):
-    """По одній спробі на модель: основна, резервна і третя.
-
-    Повертаємо лише валідний JSON. Фактична модель фіксується в session_state,
-    а викликач зберігає її в контрольній точці разом із результатом.
-    """
+    """Validate strict JSON; retry only an invalid model response, at most once."""
     response_schema = None
     if expected == 'visual':
         response_schema = {
@@ -743,151 +478,57 @@ def _gemini_json(parts, api_key, model, expected=None):
             }, 'required': ['items'],
         }
     config = {'temperature': 0, 'responseMimeType': 'application/json',
-              'maxOutputTokens': 1600}
+              'maxOutputTokens': 4096}
     if response_schema:
         config['responseSchema'] = response_schema
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
-    backup = str(st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)).strip()
-    # Навіть якщо старе значення залишилося в Secrets, недоступну модель не викликаємо.
-    third = str(st.secrets.get('GEMINI_THIRD_MODEL', THIRD_MODEL_DEFAULT)).strip()
-    # Не викликаємо застарілу модель, навіть якщо вона лишилася в Secrets.
-    if third in ('gemini-2.5-flash-lite', 'gemini-2.5-flash'):
-        third = THIRD_MODEL_DEFAULT
-    # Порядок моделей не змінює ключ контрольної точки й критерії ТЗ.
-    # Кожен запит надсилаємо щонайбільше раз на модель; успішну відповідь кешуємо.
-    # Порядок погоджено: спочатку Gemini, лише потім Gemma для тексту.
-    ordered = [model, backup, third]
-    # Points are text-only; visual batches have JPEG images. Try Gemma 4 after Gemini for both.
-    choices = list(dict.fromkeys(ordered + (list(GEMMA_TEXT_MODELS)
-                                          if expected in ('text', 'points', 'visual') else [])))
-    now = time.time()
-    # Не звертаємося до моделі, яка щойно вичерпала квоту.
-    blocked = st.session_state.setdefault('_tot_model_block_until', {})
-    vision_unsupported = st.session_state.setdefault('_tot_gemma_vision_unsupported', {})
-    tried = []
-    timeout = httpx.Timeout(connect=10.0, read=35.0, write=20.0, pool=10.0)
-    with httpx.Client(timeout=timeout) as client:
-        for candidate_model in (choices if api_key else []):
-            if float(blocked.get(candidate_model, 0) or 0) > now:
-                tried.append(f'{candidate_model}: тимчасово заблокована після API-помилки')
-                continue
-            is_gemma = candidate_model.startswith('gemma-4-')
-            has_images = any('inline_data' in part for part in parts)
-            # A 400 response to an image request must not disable text analysis.
-            if is_gemma and has_images and vision_unsupported.get(candidate_model):
-                tried.append(f'{candidate_model}: вхідні зображення API не підтримує')
-                continue
-            candidate_config = dict(config)
-            if is_gemma:
-                # Для Gemma 4 JSON просимо в тексті. Не передаємо responseSchema,
-                # оскільки її підтримка може відрізнятися від Gemini.
-                candidate_config = {'temperature': 0, 'maxOutputTokens': 1500}
-                # Gemma has 16k input tokens/minute per model on the user's free tier.
-                # Slow down image requests and shrink visual payloads.
-                last = st.session_state.setdefault('_tot_gemma_last_request', {})
-                gap = 25.0 if has_images else 12.0
-                remaining = gap - (time.monotonic() - float(last.get(candidate_model, 0)))
-                if remaining > 0:
-                    time.sleep(remaining)
-                last[candidate_model] = time.monotonic()
-            candidate_parts = parts
-            if is_gemma and has_images:
-                # JPEG bytes already come from our own PDF renderer. Reduce resolution
-                # so a few slides fit within the smaller Gemma throughput allowance.
-                from PIL import Image
-                candidate_parts = []
-                for part in parts:
-                    if 'inline_data' not in part:
-                        candidate_parts.append(part)
-                        continue
-                    try:
-                        blob = base64.b64decode(part['inline_data']['data'])
-                        with Image.open(io.BytesIO(blob)) as im:
-                            im = im.convert('RGB')
-                            im.thumbnail((720, 720))
-                            out = io.BytesIO()
-                            im.save(out, format='JPEG', quality=68, optimize=True)
-                            candidate_parts.append({'inline_data': {'mime_type': 'image/jpeg',
-                                'data': base64.b64encode(out.getvalue()).decode('ascii')}})
-                    except Exception:
-                        candidate_parts.append(part)
-            candidate_body = {'contents': [{'role': 'user', 'parts': candidate_parts}],
-                              'generationConfig': candidate_config}
-            url = ('https://generativelanguage.googleapis.com/v1beta/models/'
-                   f'{candidate_model}:generateContent')
+    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
+    # Повторюємо лише тимчасові помилки 429/5xx або мережі. Відповіді 401/403
+    # (права доступу) і 400 (помилка запиту) не повторюємо.
+    # Обмеження: максимум три HTTP-спроби для одного незавершеного запиту.
+    retry_delays = (2.0, 6.0)
+    with httpx.Client(timeout=120.0) as client:
+        for attempt in range(3):
             try:
-                response = client.post(url, params={'key': api_key}, json=candidate_body)
+                response = client.post(url, params={'key': api_key}, json=body)
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
-                blocked[candidate_model] = time.time() + 600
-                tried.append(f'{candidate_model}: мережева помилка ({type(exc).__name__})')
+                if attempt == 2:
+                    raise GeminiTransientError('Gemini: тимчасова помилка з’єднання після 3 спроб.') from exc
+                time.sleep(retry_delays[attempt])
                 continue
             status = response.status_code
             if status in (429, 500, 502, 503, 504):
-                # 429 може бути денним лімітом; не спамимо повторними запитами.
+                if attempt == 2:
+                    raise GeminiTransientError(
+                        f'Gemini HTTP {status} після 3 спроб; компонент залишено для повторної перевірки.')
+                # Retry-After is optional and may be an HTTP date; only bounded numeric seconds are used.
+                retry_after = response.headers.get('Retry-After', '')
                 try:
-                    payload_error = response.json().get('error', {})
-                    message = str(payload_error.get('message', ''))
-                except (ValueError, TypeError, AttributeError):
-                    message = ''
-                # 429 не завжди означає денну квоту. Не блокуємо модель на
-                # 24 години через коротке перевищення RPM або TPM.
-                is_daily = bool(re.search(r'per.?day|daily|requests.?per.?day|RPD', message, re.I))
-                if status == 429:
-                    cooldown = 3600 if is_daily else 90
-                else:
-                    cooldown = 90
-                blocked[candidate_model] = time.time() + cooldown
-                tried.append(f'{candidate_model}: HTTP {status}' +
-                             (f' ({message[:170]})' if message else ''))
-                continue
-            if status == 404:
-                # Модель недоступна для цього проєкту. Не зупиняємо пакет.
-                blocked[candidate_model] = float('inf')
-                tried.append(f'{candidate_model}: HTTP 404 — модель недоступна; пропущено')
-                continue
-            if is_gemma and status in (400, 403):
-                if has_images and status == 400:
-                    vision_unsupported[candidate_model] = True
-                    tried.append(f'{candidate_model}: HTTP 400 — зображення недоступні для цієї моделі/API')
-                else:
-                    blocked[candidate_model] = time.time() + 3600
-                    tried.append(f'{candidate_model}: HTTP {status} — не підтримується поточний запит')
+                    delay = max(retry_delays[attempt], min(float(retry_after), 15.0))
+                except (ValueError, TypeError):
+                    delay = retry_delays[attempt]
+                time.sleep(delay)
                 continue
             if status >= 400:
-                try:
-                    details = response.json().get('error', {}).get('message', '')
-                except (ValueError, TypeError, AttributeError):
-                    details = ''
-                tried.append(f'{candidate_model}: HTTP {status} — {str(details)[:180]}')
-                blocked[candidate_model] = time.time() + (3600 if status in (401, 403) else 120)
-                continue
+                raise RuntimeError(f'Gemini HTTP {status}; перевірка не виконана.')
             try:
                 obj = _parse_gemini_response(response.json())
-            except (GeminiOutputError, ValueError, TypeError):
-                tried.append(f'{candidate_model}: некоректний структурований результат')
+                if expected == 'visual' and (not isinstance(obj.get('links'), list)
+                        or not isinstance(obj.get('supports_lesson'), bool)):
+                    raise GeminiOutputError('Невірна структура links/supports_lesson.')
+                if expected == 'points' and not isinstance(obj.get('points'), list):
+                    raise GeminiOutputError('Невірна структура points.')
+                if expected == 'text' and not isinstance(obj.get('items'), list):
+                    raise GeminiOutputError('Невірна структура items.')
+                return obj
+            except (GeminiOutputError, ValueError):
+                if attempt == 2:
+                    raise GeminiOutputError('Gemini після повторних спроб не повернув коректний JSON.')
+                # Некоректний JSON: не змінюємо критерії і не позначаємо
+                # документ як такий, що не відповідає ТЗ.
                 continue
-            if expected == 'visual' and (not isinstance(obj.get('links'), list)
-                    or not isinstance(obj.get('supports_lesson'), bool)):
-                tried.append(f'{candidate_model}: некоректна схема visual')
-                continue
-            if expected == 'points' and not isinstance(obj.get('points'), list):
-                tried.append(f'{candidate_model}: некоректна схема points')
-                continue
-            if expected == 'text' and not isinstance(obj.get('items'), list):
-                tried.append(f'{candidate_model}: некоректна схема items')
-                continue
-            st.session_state['_tot_last_success_model'] = candidate_model
-            return obj
-    alternative = _external_json_fallback(parts, expected)
-    if alternative is not None:
-        return alternative
-    detail = st.session_state.get('_tot_external_last_error', '')
-    if detail:
-        tried.append('OpenRouter: ' + str(detail)[:230])
-    raise GeminiTransientError(
-        'Моделі не повернули валідного структурованого результату; успішні частини збережено. '
-        + '; '.join(tried))
+    raise GeminiOutputError('Не вдалося отримати структурований результат.')
 
 
 def _teacher_key_points(text, api_key, model):
@@ -895,18 +536,18 @@ def _teacher_key_points(text, api_key, model):
     if not text.strip():
         return []
     prompt = (
-        'Знайди до 5 конкретних ключових змістових моментів ЦЬОГО уроку, '
+        'Знайди до 8 конкретних ключових змістових моментів ЦЬОГО уроку, '
         'які можна співвіднести із презентацією. Не вигадуй тем чи результатів. '
         'Для кожного поверни label (до 90 символів) та quote — дослівний '
         'фрагмент з конспекту довжиною щонайменше 12 символів, що доводить label. '
         'Не додавати моментів без дослівного доказу. '
         'JSON: {"points":[{"label":"...","quote":"..."}]}\nКОНСПЕКТ:\n'
-        + text[:6500]
+        + text[:60000]
     )
     data = _gemini_json([{'text': prompt}], api_key, model, expected='points')
     candidates = data.get('points', []) if isinstance(data, dict) else []
     points = []
-    for point in candidates[:5]:
+    for point in candidates[:8]:
         if not isinstance(point, dict):
             continue
         quote = str(point.get('quote', ''))
@@ -942,30 +583,23 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
     # Не витрачаємо Gemini на ключові моменти, якщо презентацію не вдалось візуалізувати.
     pdf_raw = _slide_pdf(raw, filename)
     points = state.get('points')
-    if points is None or state.get('points_error'):
+    if points is None:
         try:
             points = _teacher_key_points(teacher_text, api_key, model)
-            state.pop('points_error', None)
-        except GeminiOutputError as exc:
+        except GeminiOutputError:
+            points = []
             state['points_error'] = 'Не вдалося отримати структурований перелік ключових моментів.'
-            if checkpoint:
-                checkpoint()
-            raise GeminiOutputError('Перелік ключових моментів не отримано; презентація залишається у черзі.') from exc
         state['points'] = points
-        if points:
-            state['points_model'] = st.session_state.get('_tot_last_success_model', model)
         if checkpoint:
             checkpoint()
     if not points:
         return '?', '?', ['Ключові моменти конспекту не підтверджені цитатами.']
-    # Two slides per request for a new visual run: safer for Gemma 4's lower TPM.
-    # Preserve historical six-slide checkpoints without discarding completed work.
-    batches = _render_slide_batches(pdf_raw, batch_size=(6 if state.get('batches') else 1))
+    batches = _render_slide_batches(pdf_raw)
     items = [{'point_id': i + 1, 'label': p['label']} for i, p in enumerate(points)]
     batch_results = state.setdefault('batches', {})
     for batch in batches:
         batch_id = str(batch[0][0])
-        if batch_id in batch_results and not batch_results[batch_id].get('error'):
+        if batch_id in batch_results:
             continue
         permitted = [n for n, _ in batch]
         prompt = (
@@ -987,13 +621,13 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
                         'data': base64.b64encode(jpg).decode('ascii')}})
         try:
             response = _gemini_json(parts, api_key, model, expected='visual')
-        except GeminiOutputError as exc:
-            # Preserve successful batches; reattempt only this failed batch next time.
+        except GeminiOutputError:
+            # Model formatting error is not a TЗ violation. Keep all previous batches.
             batch_results[batch_id] = {'links': [], 'supports': False,
                                        'error': 'Не отримано структурованої відповіді Gemini'}
             if checkpoint:
                 checkpoint()
-            raise GeminiOutputError('Неправильна відповідь для пакета слайдів; залишено у черзі.') from exc
+            continue
         valid = []
         for link in response.get('links', []):
             if not isinstance(link, dict):
@@ -1004,8 +638,7 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
                     and slide in permitted and len(evidence) >= 8:
                 valid.append([i, slide, evidence[:160], str(link.get('kind', ''))])
         batch_results[batch_id] = {'links': valid,
-                                   'supports': response.get('supports_lesson') is True,
-                                   'model': st.session_state.get('_tot_last_success_model', model)}
+                                   'supports': response.get('supports_lesson') is True}
         if checkpoint:
             checkpoint()
     covered = {item[0] for result in batch_results.values() for item in result['links']}
@@ -1190,7 +823,7 @@ def _render_tot_tables(tables, notes):
         if rows:
             df = pd.DataFrame(rows)
             st.dataframe(df.style.map(_fmt_color), hide_index=True,
-                         width='stretch', height=min(510, 90 + 37 * len(df)))
+                         use_container_width=True, height=min(510, 90 + 37 * len(df)))
     st.download_button('Завантажити три таблиці Excel',
                        data=_xlsx_bytes(tables, notes),
                        file_name='perevirka_TZ_TOT.xlsx',
@@ -1200,79 +833,10 @@ def _render_tot_tables(tables, notes):
         for note in dict.fromkeys(notes):
             st.write(note)
 
-def _diagnose_model(model, api_key):
-    """One tiny, explicitly requested API probe; never sends educational files."""
-    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}'
-    result = {'Модель': model, 'Доступ у каталозі': 'Не визначено',
-              'Генерація': 'Не запускалася', 'Пояснення': ''}
-    with httpx.Client(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
-        try:
-            meta = client.get(url, params={'key': api_key})
-        except httpx.RequestError as exc:
-            result['Пояснення'] = f'Помилка з’єднання під час перевірки каталогу: {type(exc).__name__}'
-            return result
-        result['Доступ у каталозі'] = f'HTTP {meta.status_code}'
-        if meta.status_code != 200:
-            try:
-                error = meta.json().get('error', {})
-                result['Пояснення'] = str(error.get('message', ''))[:350]
-            except (ValueError, TypeError, AttributeError):
-                pass
-            return result
-        body = {'contents': [{'role': 'user', 'parts': [{'text': 'Відповідай одним словом: ТАК'}]}],
-                'generationConfig': {'maxOutputTokens': 100, 'temperature': 0}}
-        try:
-            response = client.post(url + ':generateContent', params={'key': api_key},
-                                   json=body, timeout=httpx.Timeout(65.0, connect=8.0))
-        except httpx.TimeoutException as exc:
-            result['Генерація'] = 'Тайм-аут'
-            result['Пояснення'] = f'{type(exc).__name__}: модель не відповіла за відведений час'
-            return result
-        except httpx.RequestError as exc:
-            result['Генерація'] = 'Мережева помилка'
-            result['Пояснення'] = type(exc).__name__
-            return result
-        result['Генерація'] = f'HTTP {response.status_code}'
-        if response.status_code == 200:
-            result['Пояснення'] = 'Короткий запит виконано. Це не гарантує обробку великих файлів.'
-        else:
-            try:
-                error = response.json().get('error', {})
-                result['Пояснення'] = (str(error.get('status', '')) + ': ' +
-                                       str(error.get('message', '')))[:500]
-            except (ValueError, TypeError, AttributeError):
-                result['Пояснення'] = response.text[:200]
-            retry_after = response.headers.get('Retry-After')
-            if retry_after:
-                result['Пояснення'] += f' | Retry-After: {retry_after}'
-    return result
-
-
 def render_tot_tz_review():
     st.title('Перевірка ТЗ для ТОТ')
-    if st.secrets.get('OPENROUTER_ENABLED', False):
-        if st.session_state.get('_tot_openrouter_daily_exhausted'):
-            st.warning('OpenRouter: вичерпано денний ліміт безкоштовних моделей. ' 
-                       'Повторні API-запити у поточній сесії вимкнено; локальна перевірка працює.')
-        st.caption('Резервний провайдер OpenRouter увімкнено: викликається тільки після недоступності Google AI.')
-    else:
-        st.caption('Резервний провайдер вимкнено. Матеріали передаються лише до Google AI.')
-    with st.expander('Діагностика доступності моделей (без навчальних файлів)'):
-        st.caption('Одна коротка перевірка вибраної моделі. Кожне натискання витрачає один API-запит, якщо модель доступна.')
-        diag_models = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite',
-                       'gemini-3.8-flash', 'gemma-4-26b-a4b-it', 'gemma-4-31b-it']
-        diag_model = st.selectbox('Модель для тесту', diag_models, key='tot_diag_model')
-        if st.button('Перевірити цю модель', key='tot_diag_button'):
-            diag_key = st.secrets.get('GEMINI_API_KEY', '')
-            if not diag_key:
-                st.error('GEMINI_API_KEY не налаштовано у Streamlit Secrets.')
-            else:
-                with st.spinner('Виконую короткий тест API'):
-                    st.session_state['tot_diagnostic_result'] = _diagnose_model(diag_model, diag_key)
-        if 'tot_diagnostic_result' in st.session_state:
-            st.json(st.session_state['tot_diagnostic_result'])
     st.caption('Пункт 3.2 · завантаження папками або ZIP · три таблиці · один рядок на урок')
-    st.warning('Для змістової перевірки дані файлів передаються до Gemini API, а за увімкненого резерву — також до OpenRouter. Переконайтеся, що таке передавання дозволено.')
+    st.warning('Для змістової перевірки текст файлів передається до Gemini API. Не завантажуйте матеріали без дозволу на таке передавання.')
     subject = st.text_input('Навчальний предмет', key='tot_subject')
     grade = st.selectbox('Клас', list(range(5, 13)), key='tot_grade')
     mode = st.radio('Завантаження матеріалів', ['Папка', 'ZIP-архів'], horizontal=True, key='tot_source')
@@ -1297,19 +861,8 @@ def render_tot_tz_review():
         st.warning(note)
 
     ai_key = st.secrets.get('GEMINI_API_KEY', '')
-    external_enabled = str(st.secrets.get('OPENROUTER_ENABLED', False)).lower() in ('true', '1', 'yes', 'on')
-    external_available = external_enabled and bool(str(st.secrets.get('OPENROUTER_API_KEY', '')).strip())
-    ai_available = bool(ai_key) or external_available
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
-    backup_model = st.secrets.get('GEMINI_BACKUP_MODEL', BACKUP_MODEL_DEFAULT)
-    third_model = str(st.secrets.get('GEMINI_THIRD_MODEL', THIRD_MODEL_DEFAULT)).strip()
-    if third_model in ('gemini-2.5-flash-lite', 'gemini-2.5-flash'):
-        third_model = THIRD_MODEL_DEFAULT
-    st.caption('Порядок текстової перевірки: Gemini 3.1 Flash Lite → Gemini 3.5 Flash Lite → '
-               'Gemini 3.8 Flash → Gemma 4 26B → Gemma 4 31B (також для слайдів, якщо API приймає зображення). '
-               'Візуальну перевірку слайдів також може виконувати OpenRouter, якщо повертає потрібні докази. '
-               'Успішні результати зберігаються після кожної частини.')
-    st.caption('Змістові критерії перевіряють Gemma / Gemini лише за дослівними доказами з файлу. '
+    st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
                'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
     if not recognized or not subject.strip():
         return
@@ -1339,24 +892,6 @@ def render_tot_tz_review():
             for criterion, value in list(saved_item['row'].items()):
                 if value == 'Так*':
                     saved_item['row'][criterion] = 'Так'
-    # Upgrade old checkpoints: a technically processed file with unverified AI
-    # criteria is NOT a completed content review. Reuse its existing technical row.
-    state.setdefault('partial', {})
-    for old_key, old_record in list(state.get('files', {}).items()):
-        if not isinstance(old_record, dict):
-            continue
-        old_row = old_record.get('row', {})
-        kind = {'Конспект': 'teacher', 'Робочий аркуш': 'worksheet',
-                'Презентація': 'presentation'}.get(old_record.get('table'))
-        if kind is None or not isinstance(old_row, dict):
-            continue
-        required = ([*CRITERIA[kind]] if kind == 'teacher' else
-                    ['Типи завдань', 'Рівні складності', 'Поля відповідей', 'Рефлексія',
-                     'Глосарій', 'Призначення'] if kind == 'worksheet' else
-                    ['Візуалізація ключових моментів', 'Підтримка заняття / відеоуроку'])
-        if any(str(old_row.get(k, '?')).startswith('?') for k in required):
-            state['partial'].setdefault(old_key, old_record)
-            del state['files'][old_key]
     done = set(state.get('files', {}))
     all_lessons = sorted({lesson for _, _, lesson, _ in recognized})
     complete = []
@@ -1365,10 +900,9 @@ def render_tot_tz_review():
         if all(f'{lesson}|{comp}' in done for comp in {c for _, _, c in entries}):
             complete.append(lesson)
     st.write(f'Збережено результатів за компонентами: **{len(done)}**; '
-             f'повністю завершено уроків: **{len(complete)}/{len(all_lessons)}**; '
-             f'у черзі на змістову перевірку: **{len(state.get("partial", {}))}**.')
-    st.caption('За один запуск обробляємо весь пакет. Успішні результати зберігаються; '
-               'після недоступності Gemini технічна перевірка триває без повторних запитів.')
+             f'повністю завершено уроків: **{len(complete)}/{len(all_lessons)}**.')
+    st.caption(f'За один запуск — до {LESSONS_PER_CLICK} уроків, щоб можна було '
+               'переглядати результати й продовжувати після обмеження Gemini.')
 
     def persist():
         nonlocal state
@@ -1381,9 +915,7 @@ def render_tot_tz_review():
 
     def report_state():
         tables = {'Конспект': [], 'Робочий аркуш': [], 'Презентація': []}
-        merged_items = dict(state.get('partial', {}))
-        merged_items.update(state.get('files', {}))
-        for key, stored in merged_items.items():
+        for key, stored in state.get('files', {}).items():
             table = stored.get('table')
             if table in tables:
                 tables[table].append(stored['row'])
@@ -1397,20 +929,9 @@ def render_tot_tz_review():
                                           'Урок': lesson, 'Формат': 'Немає / не перевірено'})
         for table in tables:
             tables[table].sort(key=lambda x: int(x['Урок']))
-        provenance = [f'Урок {key.split("|")[0]}, компонент {key.split("|")[1]}: '
-                      + ', '.join(item.get('models_used') or [])
-                      for key, item in state.get('files', {}).items()
-                      if item.get('models_used')]
-        return tables, list(problems) + provenance + state.get('notes', [])
+        return tables, list(problems) + state.get('notes', [])
 
-    unfinished = max(0, len({f'{ln}|{comp}' for _, _, ln, comp in recognized}) - len(done))
-    if unfinished:
-        st.info(f'Незавершених компонентів: {unfinished}. Раніше завершені перевірки '
-                'повторно не надсилаються до Gemini. Знак ? означає, що зміст ще не перевірено.')
-    run_label = ('Завершити змістову перевірку' if state.get('partial')
-                 else 'Перевірити весь пакет')
-    if st.button(run_label, type='primary', key='tot_run_bulk'):
-
+    if st.button('Перевірити / продовжити пакет', type='primary', key='tot_run_bulk'):
         try:
             # Preflight: do not spend Gemini tokens when persistent saving is unavailable.
             persist()
@@ -1418,10 +939,9 @@ def render_tot_tz_review():
             st.error('Запуск зупинено до звернень до Gemini: немає надійного '
                      'збереження на Google Drive. ' + str(exc))
         else:
-            if external_available:
-                st.info('OpenRouter налаштований як резервний провайдер. Після невдач Google змістова перевірка продовжиться через OpenRouter.')
-            if not ai_available:
-                st.warning('Немає активного ключа Gemini або OpenRouter: змістові критерії залишаться у черзі.')
+            if not ai_key:
+                st.error('GEMINI_API_KEY не налаштовано; змістову перевірку не запускали.')
+                return
             grouped = defaultdict(lambda: defaultdict(list))
             extraction = st.progress(0, text='Підготовка локальних файлів')
             for i, (fname, raw, lesson, component) in enumerate(recognized, 1):
@@ -1441,10 +961,8 @@ def render_tot_tz_review():
             if not current_lessons:
                 st.success('Усі доступні уроки вже опрацьовані; результати відновлено.')
             else:
-                counter = st.progress(0, text='Перевірка критеріїв Gemini / OpenRouter')
+                counter = st.progress(0, text='Перевірка критеріїв Gemini')
                 halted = False
-                gemini_unavailable = not ai_available
-                state.setdefault('partial', {})
                 for lesson_index, lesson in enumerate(current_lessons):
                     for component, title in [('teacher', 'Конспект'),
                                              ('worksheet', 'Робочий аркуш'),
@@ -1462,40 +980,17 @@ def render_tot_tz_review():
                         row = _base_row(subject.strip(), grade, lesson)
                         row['Файл'] = PurePosixPath(fname).name
                         content = {key: '?' for key in CRITERIA[component]}
-                        # Коли Gemini тимчасово недоступний, технічні показники
-                        # все одно формуються й зберігаються для всього пакета.
-                        if gemini_unavailable:
-                            _apply_result(row, component, parsed, content)
-                            state['partial'][fkey] = {
-                                'table': title, 'row': row, 'reason': 'Gemini тимчасово недоступний'}
-                            try:
-                                persist()
-                            except Exception as save_exc:
-                                halted = True
-                                st.error('Помилка збереження: ' + str(save_exc))
-                                break
-                            continue
                         try:
                             ai_cache_key = hashlib.sha256((component + '\0' + ai_model + '\0' +
                                                            parsed['text']).encode('utf-8')).hexdigest()
                             state.setdefault('ai_cache', {})
                             if ai_cache_key in state['ai_cache']:
                                 content = state['ai_cache'][ai_cache_key]
-                            elif ai_available and parsed['text'].strip() and component != 'presentation':
-                                text_progress = state.setdefault('text_chunks', {}).setdefault(ai_cache_key, {})
-                                content = _gemini_evaluate(
-                                    parsed['text'], component, ai_key, ai_model,
-                                    chunk_state=text_progress, checkpoint=persist)
+                            elif ai_key and parsed['text'].strip() and component != 'presentation':
+                                content = _cached_ai(parsed['text'], component, ai_key, ai_model)
                                 state['ai_cache'][ai_cache_key] = content
-                                state.setdefault('ai_cache_models', {})[ai_cache_key] = ', '.join(
-                                    dict.fromkeys(v.get('model', ai_model)
-                                                  for v in text_progress.values()))
-                                persist()  # Completion checkpoint: avoid repeated full-document analysis.
+                                persist()  # Save the completed Gemini call immediately.
                             _apply_result(row, component, parsed, content)
-                            used_models = []
-                            if component != 'presentation' and parsed['text'].strip():
-                                used_models = [state.get('ai_cache_models', {}).get(
-                                    ai_cache_key, ai_model)]
                             if component == 'presentation':
                                 teacher_options = grouped[lesson].get('teacher', [])
                                 teacher_text = ''
@@ -1504,7 +999,7 @@ def render_tot_tz_review():
                                                       if n.lower().endswith('.docx')),
                                                      teacher_options[0])
                                     teacher_text = preferred[1].get('text', '')
-                                if ai_available and teacher_text:
+                                if ai_key and teacher_text:
                                     visual_key = hashlib.sha256((ai_model + '\0' +
                                         hashlib.sha256(raw).hexdigest() + '\0' +
                                         hashlib.sha256(teacher_text.encode('utf-8')).hexdigest()
@@ -1540,48 +1035,19 @@ def render_tot_tz_review():
                                     row['Підтримка заняття / відеоуроку'] = purpose
                                     state.setdefault('notes', []).extend(
                                         f'Урок {lesson} · {fname}: {n}' for n in evidence)
-                            if component == 'presentation':
-                                used_models = sorted(set(
-                                    ([vstate.get('points_model')] if vstate.get('points_model') else []) +
-                                    [x.get('model') for x in vstate.get('batches', {}).values() if x.get('model')]))
-                            # Mark complete only when every required content check ran.
-                            if component == 'presentation':
-                                content_pending = (str(row.get('Візуалізація ключових моментів', '?')).startswith('?')
-                                                   or str(row.get('Підтримка заняття / відеоуроку', '?')).startswith('?')
-                                                   or any(v.get('error') for v in vstate.get('batches', {}).values())
-                                                   if teacher_text and ai_available else True)
-                            else:
-                                content_pending = (not parsed['text'].strip() or
-                                                   any(str(row.get(k, '?')).startswith('?') for k in
-                                                       (CRITERIA['teacher'] if component == 'teacher' else
-                                                        ['Типи завдань', 'Рівні складності', 'Поля відповідей',
-                                                         'Рефлексія', 'Глосарій', 'Призначення'])))
-                            if content_pending:
-                                state['partial'][fkey] = {
-                                    'table': title, 'row': row,
-                                    'reason': 'Змістові критерії ще не завершено',
-                                    'file_hash': hashlib.sha256(raw).hexdigest(),
-                                }
-                                persist()
-                                continue
-                            state['partial'].pop(fkey, None)
                             state['files'][fkey] = {'table': title, 'row': row,
-                                                    'models_used': used_models,
                                                     'file_hash': hashlib.sha256(raw).hexdigest()}
                             persist()
-                        except (GeminiTransientError, GeminiOutputError) as exc:
-                            # Не блокуємо весь пакет після API-помилки одного документа.
-                            # Google-моделі мають окремі cooldown, а OpenRouter викликається
-                            # на наступних незавершених частинах незалежно від Google.
-                            _apply_result(row, component, parsed, content)
-                            state['partial'][fkey] = {
-                                'table': title, 'row': row, 'reason': str(exc)}
-                            st.warning(f'Урок {lesson}, {title}: {exc} '
-                                       'Компонент залишено у черзі; наступні файли продовжимо через доступні провайдери.')
+                        except GeminiTransientError as exc:
+                            # Збережені відповіді не повторюємо. Цей компонент лишається
+                            # незавершеним; наступні компоненти та уроки перевіряємо далі.
                             note = f'Урок {lesson}, {title}: {exc}'
+                            st.warning(note + ' Інші компоненти продовжуємо перевіряти.')
                             notes = state.setdefault('notes', [])
                             if note not in notes:
                                 notes.append(note)
+                            # Зберігаємо вже завершені частини, але НЕ створюємо
+                            # state[files][fkey], щоб не позначати компонент готовим.
                             try:
                                 persist()
                             except Exception as save_exc:
@@ -1602,17 +1068,13 @@ def render_tot_tz_review():
                         break
                 counter.empty()
                 if not halted:
-                    if gemini_unavailable:
-                        st.info('Технічну перевірку збережено. Змістовий аналіз очікує доступного API-провайдера.')
-                    else:
-                        st.success('Доступні компоненти пакета перевірено й збережено.')
+                    st.success('Частину пакета завершено й збережено. '
+                               'Для незавершених компонентів та наступних уроків натисни «Перевірити / продовжити пакет».')
 
     # Show results even if Gemini failed or processing was interrupted.
     tables, notes = report_state()
     if any(tables.values()):
         _render_tot_tables(tables, notes)
-    st.caption('Повна змістова перевірка можлива тільки після успішних відповідей Gemini або OpenRouter. '
-               'Технічно перевірені документи зі знаком ? не вважаються повністю перевіреними.')
     st.download_button('Резервна копія прогресу (JSON)',
                        data=_checkpoint_download(state),
                        file_name='tot_checkpoint_backup.json', mime='application/json',
