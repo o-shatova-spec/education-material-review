@@ -1881,8 +1881,9 @@ if start:
                     fraction = min(max(float(fraction), 0.0), 1.0)
                     if current_stage is not None:
                         current_stage.caption(label)
-                    overall.progress((index + fraction) / total_documents,
-                                     text=f'Пакет: документ {doc_no}/{total_documents} · {int(fraction * 100)}% етапів')
+                    completed_before = sum(bool(ss.batch_reviews.get(k, {}).get('text_complete') and ss.batch_reviews.get(k, {}).get('visual_complete') and not ss.batch_reviews.get(k, {}).get('visual_limitations')) for k in active_keys[:index])
+                    overall.progress(min(0.99, (completed_before + fraction) / total_documents),
+                                     text=f'Документ {doc_no}/{total_documents} · {label}')
 
                 try:
                     update_document(0.02, 'Читання документа та підготовка тексту…')
@@ -2231,7 +2232,7 @@ if start:
             if run_had_errors:
                 run_status.update(label='Перевірка призупинена: є помилки API або файлів',
                                   state='error', expanded=False)
-                st.warning('Показано журнал помилок. Успішні частини збережено, '
+                st.warning('Деталі доступні в налаштуваннях → Діагностика системи. Успішні частини залишено в сесії, '
                            'їх не потрібно перевіряти повторно.')
             elif all_complete and not upload_notes:
                 overall.progress(1.0, text=f'Пакет завершено: {total_documents}/{total_documents}')
@@ -2240,7 +2241,7 @@ if start:
             else:
                 run_status.update(label='Пакет опрацьовано частково', state='error', expanded=False)
                 st.warning('Частина роботи залишилася незавершеною. '
-                           'Результати збережено; можна продовжити наступним запуском.')
+                           'Наявні результати доступні в поточній сесії; можна продовжити перевірку.')
 
 if not any(ss.batch_reviews.get(k) for k in active_keys):
     st.stop()
