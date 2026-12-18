@@ -19,7 +19,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 import pymupdf
 
 from agent import API_URL, MODEL
-from gemini_limits import wait_for_request_slot
+from gemini_limits import (wait_for_request_slot, pause_after_quota_error,
+                           record_response_usage)
 
 MAX_ITEMS = None  # Усі об'єкти, без обрізання документа на 80-му.
 MAX_INLINE_BYTES = 3_000_000
@@ -443,10 +444,12 @@ def _request_visual_json(items, subject, grade, api_key, model, notify):
         wait_for_request_slot()
         with urlopen(request, timeout=120) as response:
             response_data = json.load(response)
+        record_response_usage(response_data)
     except HTTPError as exc:
         if notify:
             notify('failed', 1, 1, f'HTTP {exc.code}')
         if exc.code == 429:
+            pause_after_quota_error(exc.headers.get('Retry-After') if exc.headers else None)
             raise RuntimeError('Вичерпано квоту Gemini API (HTTP 429).') from None
         if exc.code in (401, 403):
             raise RuntimeError('Немає доступу до Gemini API (HTTP 401/403).') from None
