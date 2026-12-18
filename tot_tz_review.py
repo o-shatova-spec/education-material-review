@@ -835,7 +835,7 @@ def _render_tot_tables(tables, notes):
         for note in dict.fromkeys(notes):
             st.write(note)
 
-def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
+def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai=True, progress_callback=None):
     files, issues = _files(mode, uploads)
     recognized, problems = [], list(issues)
     for filename, raw in files:
@@ -848,7 +848,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
     st.caption(f'Знайдено файлів: {len(files)}; розпізнано: {len(recognized)}; зауважень: {len(problems)}')
     diagnostics = []
 
-    ai_key = st.secrets.get('GEMINI_API_KEY', '')
+    ai_key = st.secrets.get('GEMINI_API_KEY', '') if use_ai else ''
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
     st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
                'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
@@ -857,7 +857,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
 
     # Persistent checkpoint is tied to the exact materials and user, not a lesson number alone.
     identity = _checkpoint_identity(subject, grade, str(st.user.get('email') or ''),
-                                    ai_model, recognized)
+                                    ai_model if use_ai else "local-only", recognized)
     checkpoint_key = 'tot_checkpoint_' + identity
     checkpoint_id_key = 'tot_checkpoint_id_' + identity
     name = _checkpoint_filename(identity)
@@ -927,11 +927,16 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
     if start:
         show_step(3)
         persist()
-        if not ai_key:
+        if use_ai and not ai_key:
             st.error('GEMINI_API_KEY не налаштовано; змістову перевірку не запускали.')
             return
         grouped = defaultdict(lambda: defaultdict(list))
-        extraction = st.progress(0, text='Підготовка локальних файлів')
+        extraction = st.empty()
+        def progress(value, text=''):
+            if progress_callback:
+                progress_callback(value)
+            else:
+                extraction.progress(value, text=text)
         for i, (fname, raw, lesson, component) in enumerate(recognized, 1):
             try:
                 parsed = _cached_extract(fname, raw, component)
@@ -939,7 +944,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
             except Exception as exc:
                 state.setdefault('notes', []).append(
                     f'{fname}: помилка читання: {type(exc).__name__}: {exc}')
-            extraction.progress(0.15 * i / len(recognized),
+            progress(0.15 * i / len(recognized),
                                 text=f'Підготовлено {i}/{len(recognized)} файлів (без Gemini)')
         remaining_lessons = [lesson for lesson in sorted(grouped)
                              if any(f'{lesson}|{comp}' not in state['files']
@@ -950,7 +955,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
             st.success('Усі доступні уроки вже опрацьовані; результати відновлено.')
         else:
             counter = extraction
-            counter.progress(0.15, text='Перевірка критеріїв Gemini')
+            progress(0.15, text='Перевірка критеріїв Gemini')
             halted = False
             for lesson_index, lesson in enumerate(current_lessons):
                 for component, title in [('teacher', 'Конспект'),
@@ -968,7 +973,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
                         options[0])
                     row = _base_row(subject.strip(), grade, lesson)
                     row['Файл'] = PurePosixPath(fname).name
-                    content = {key: '?' for key in CRITERIA[component]}
+                    content = {key: ('?' if use_ai else 'Не оцінювалося') for key in CRITERIA[component]}
                     try:
                         ai_cache_key = hashlib.sha256((component + '\0' + ai_model + '\0' +
                                                        parsed['text']).encode('utf-8')).hexdigest()
@@ -980,7 +985,9 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
                             state['ai_cache'][ai_cache_key] = content
                             persist()  # Save the completed Gemini call immediately.
                         _apply_result(row, component, parsed, content)
-                        if component == 'presentation':
+                        if not use_ai and component == 'presentation':
+                            row['Візуалізація ключових моментів'] = 'Не оцінювалося'
+                        if use_ai and component == 'presentation':
                             teacher_options = grouped[lesson].get('teacher', [])
                             teacher_text = ''
                             if teacher_options:
@@ -1046,7 +1053,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
                         break
                 expected_now = {f'{ln}|{comp}' for _, _, ln, comp in recognized}
                 completed_now = len(expected_now & set(state['files']))
-                counter.progress(min(0.99, 0.15 + 0.85 * completed_now / max(1, len(expected_now))),
+                progress(min(0.99, 0.15 + 0.85 * completed_now / max(1, len(expected_now))),
                                  text=f'Завершено компонентів: {completed_now}/{len(expected_now)}')
                 if halted:
                     break
@@ -1059,6 +1066,8 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
     pending = expected - set(state['files'])
     if not pending and not problems:
         show_step(4)
+        if progress_callback:
+            progress_callback(1.0, 'Перевірку завершено')
         st.success('Перевірку пакета завершено.')
     elif start or any(tables.values()):
         st.warning(f'Перевірка неповна: залишилось компонентів — {len(pending)}; проблеми з файлами — {len(problems)}.')
