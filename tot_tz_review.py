@@ -939,17 +939,18 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
             except Exception as exc:
                 state.setdefault('notes', []).append(
                     f'{fname}: помилка читання: {type(exc).__name__}: {exc}')
-            extraction.progress(i / len(recognized),
+            extraction.progress(0.15 * i / len(recognized),
                                 text=f'Підготовлено {i}/{len(recognized)} файлів (без Gemini)')
-        extraction.empty()
         remaining_lessons = [lesson for lesson in sorted(grouped)
                              if any(f'{lesson}|{comp}' not in state['files']
                                     for comp in grouped[lesson])]
         current_lessons = remaining_lessons
         if not current_lessons:
+            extraction.empty()
             st.success('Усі доступні уроки вже опрацьовані; результати відновлено.')
         else:
-            counter = st.progress(0, text='Перевірка критеріїв Gemini')
+            counter = extraction
+            counter.progress(0.15, text='Перевірка критеріїв Gemini')
             halted = False
             for lesson_index, lesson in enumerate(current_lessons):
                 for component, title in [('teacher', 'Конспект'),
@@ -1034,21 +1035,22 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
                             persist()
                         except Exception as save_exc:
                             halted = True
-                            st.error('Не вдалося зберегти контрольну точку: ' + str(save_exc))
+                            diagnostics.append('Не вдалося зберегти контрольну точку: ' + str(save_exc))
                             break
                         continue
                     except Exception as exc:
                         halted = True
-                        st.error(f'Урок {lesson}, {title}: перевірку призупинено: '
+                        diagnostics.append(f'Урок {lesson}, {title}: перевірку призупинено: '
                                  f'{type(exc).__name__}: {exc}. '
                                  'Успішні частини залишилися в контрольній точці.')
                         break
-                counter.progress((lesson_index + 1) / len(current_lessons),
-                                 text=f'Перевірено уроків у цьому запуску: '
-                                      f'{lesson_index + 1}/{len(current_lessons)}')
+                expected_now = {f'{ln}|{comp}' for _, _, ln, comp in recognized}
+                completed_now = len(expected_now & set(state['files']))
+                counter.progress(min(0.99, 0.15 + 0.85 * completed_now / max(1, len(expected_now))),
+                                 text=f'Завершено компонентів: {completed_now}/{len(expected_now)}')
                 if halted:
                     break
-            counter.empty()
+            extraction.empty()
 
 
     # Show results even if Gemini failed or processing was interrupted.
