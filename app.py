@@ -1828,6 +1828,61 @@ if tools_visible:
             )
 
 
+def structured_report(rows, notes=()):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    wb = Workbook()
+    files = wb.active
+    files.title = "Облік матеріалів"
+    checks = wb.create_sheet("Відповідність ТЗ")
+    lessons = wb.create_sheet("Комплектність")
+    files.append(["Урок", "Файл", "Компонент", "Формат", "Обсяг", "Одиниця", "Примітка"])
+    checks.append(["Урок", "Файл", "Пункт ТЗ", "Вимога", "Результат", "Обґрунтування"])
+    lessons.append(["Урок", "Посібник", "Робочий аркуш", "Презентація", "Комплектність"])
+    groups = {}
+    def lesson(row):
+        parts = row['name'].replace(chr(92), '/').split('/')
+        for part in reversed(parts):
+            m = re.match(r'(?i)^(?:урок[ _.-]*)?(\d{1,3})(?=[ _.-]|$)', part)
+            if m: return int(m.group(1))
+        return None
+    def append(ws, values):
+        ws.append(values)
+        for cell in ws[ws.max_row]:
+            if isinstance(cell.value, str): cell.data_type = 's'
+    for row in sorted(rows, key=lambda r: (lesson(r) is None, lesson(r) or 0, r['name'])):
+        n = lesson(row)
+        label = n if n is not None else 'Не встановлено'
+        v = row.get('volume') or {}
+        e = v.get('extent') or {}
+        component = v.get('component') or row.get('component') or 'Не визначено'
+        append(files, [label,row['name'],component,e.get('format'),e.get('count'),e.get('unit'),row.get('error') or v.get('note')])
+        for c in v.get('checks', []):
+            append(checks,[label,row['name'],c.get('clause'),c.get('requirement'),c.get('status'),c.get('explanation')])
+        if not v.get('checks'):
+            append(checks,[label,row['name'],None,'Автоматична перевірка','Не оцінено',row.get('error') or v.get('note')])
+        if n is not None: groups.setdefault(n,set()).add(component)
+    for n, components in sorted(groups.items()):
+        flags = [c in components for c in ('teacher_guide','worksheet','presentation')]
+        append(lessons,[n,*['Наявний' if f else 'Не знайдено' for f in flags],'Повний' if all(flags) else 'Неповний серед завантажених файлів'])
+    if any(lesson(r) is None for r in rows): append(lessons,['Не встановлено',None,None,None,'Комплектність не оцінено без номера уроку'])
+    for note in notes: append(files,[None,None,None,None,None,None,str(note)])
+    for ws in wb:
+        ws.freeze_panes = 'A2'
+        ws.auto_filter.ref = ws.dimensions
+        for c in ws[1]:
+            c.font = Font(bold=True,color='FFFFFF')
+            c.fill = PatternFill('solid',fgColor='245B78')
+        for col in ws.columns:
+            ws.column_dimensions[get_column_letter(col[0].column)].width = min(70,max(15,max(len(str(c.value or '')) for c in col)+2))
+        for row in ws.iter_rows(min_row=2):
+            for c in row: c.alignment = Alignment(vertical='top',wrap_text=True)
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
 if review_mode == "general_tz":
     local_key = "local_tz_" + hashlib.sha256(repr(signature).encode()).hexdigest()
     if start:
@@ -1838,7 +1893,7 @@ if review_mode == "general_tz":
                 raw = doc['file'].getvalue()
                 component = doc.get('component')
                 volume = check_file_volume(doc['name'], raw, component=component) if component else {'extent':count_extent(doc['name'],raw),'checks':[], 'note':'Тип не визначено'}
-                rows.append({'name':doc['name'],'volume':volume})
+                rows.append({'name':doc['name'],'volume':volume,'component':component})
             except Exception as exc:
                 rows.append({'name':doc['name'],'error':str(exc)})
             ss[local_key] = rows
@@ -1848,12 +1903,7 @@ if review_mode == "general_tz":
         complete = len(rows)==len(documents) and not upload_notes and not any('error' in r for r in rows)
         show_step(4 if complete else 3)
         show_review_progress(len(rows)/max(1,len(documents)) if complete else min(.99,len(rows)/max(1,len(documents))), "Опрацювання завершено" if complete else "Частковий результат")
-        report = ["# Перевірка ТЗ без ШІ", "Перевірено лише реалізовані програмні вимоги. Інші критерії не оцінювалися."]
-        for r in rows:
-            report.append("## " + r['name'])
-            report.append(json.dumps(r.get('volume', {'error':r.get('error')}),ensure_ascii=False,indent=2,default=str))
-        report.extend(upload_notes)
-        st.download_button("Завантажити звіт", "\n\n".join(report).encode('utf-8'), file_name="technical_review.md")
+        st.download_button("Завантажити звіт", structured_report(rows, upload_notes), file_name="technical_review.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     st.stop()
 
 if start:
