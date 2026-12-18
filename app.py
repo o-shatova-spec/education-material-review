@@ -499,9 +499,7 @@ def csv_bytes(findings):
 
 # ---------------- ПАКЕТНА КОМПЛЕКСНА ЕКСПЕРТИЗА ----------------
 # Мовна перевірка, передбачена agent.py, залишається без змін.
-MAX_DOCUMENTS = 8
 MAX_DOCUMENT_BYTES = 15 * 1024 * 1024
-MAX_VISUAL_PER_CLICK = 40
 MAX_ZIP_ENTRIES = 200
 
 
@@ -533,6 +531,8 @@ def selected_documents(mode, source_files):
                 members = [x for x in archive.infolist() if not x.is_dir()]
                 if len(members) > MAX_ZIP_ENTRIES:
                     raise ValueError('Архів містить забагато об’єктів (понад 200).')
+                if sum(m.file_size for m in members if m.filename.lower().endswith(('.pdf', '.docx', '.pptx'))) > 250 * 1024 * 1024:
+                    raise ValueError('Розпакований обсяг документів перевищує 250 МБ.')
                 for member in members:
                     name = member.filename.replace('\\', '/')
                     # Не розпаковуємо каталоги, службові файли, шляхи виходу за межі папки.
@@ -543,9 +543,6 @@ def selected_documents(mode, source_files):
                     if member.file_size > MAX_DOCUMENT_BYTES:
                         warnings.append(f'{name}: понад 15 МБ — пропущено.')
                         continue
-                    if len(documents) >= MAX_DOCUMENTS:
-                        warnings.append(f'Ліміт: {MAX_DOCUMENTS} документів за один пакет.')
-                        break
                     item = make_document(name, archive.read(member))
                     if item is not None:
                         documents.append(item)
@@ -553,9 +550,6 @@ def selected_documents(mode, source_files):
             raise ValueError('ZIP-архів пошкоджений або недоступний для читання.') from exc
     else:
         for uploaded in (source_files or []):
-            if len(documents) >= MAX_DOCUMENTS:
-                warnings.append(f'Ліміт: {MAX_DOCUMENTS} документів за один пакет.')
-                break
             try:
                 item = make_document(uploaded.name, uploaded.getvalue())
                 if item is not None:
@@ -993,7 +987,7 @@ title.caption("Аналіз змісту, мови, методики, візуа
 with helpbox.popover("Довідка",icon=":material/help_outline:"):
     st.write("Оберіть клас, предмет і ТЗ. Завантажте документи з комп’ютера або за посиланням на файл Google Drive.")
     st.write("Для ТОТ називайте файли «Урок 1 Конспект.docx» або групуйте їх у папки «Урок 1». За один запуск перевіряються до двох уроків. Для продовження виберіть той самий пакет і предмет.")
-    st.write("Загальна перевірка охоплює до 8 документів. Перевірка ТОТ охоплює до 120 документів. Висновки ШІ потребують перевірки фахівцем.")
+    st.write("Перевірка ТОТ охоплює до 120 документів. Висновки ШІ потребують перевірки фахівцем.")
     st.markdown(f"[Український правопис]({PRAVOPYS_URL})")
 if logout.button("Вийти",icon=":material/logout:"):
     st.logout()
@@ -1088,13 +1082,17 @@ try:
 except Exception as exc:
     documents, upload_notes = [], [f'Помилка завантаження: {exc}']
 
-for note in upload_notes:
-    st.warning(note)
+with settings:
+    for note in upload_notes:
+        st.warning(note)
+if upload_notes:
+    st.warning("Не всі файли доступні для перевірки. Деталі — у налаштуваннях.")
 
 if not documents and not tools_visible:
     st.warning("Не знайдено доступних документів. Перевірте формат і розмір файлів.")
     st.stop()
-with st.expander("Файли та параметри перевірки",expanded=tools_visible):
+with settings:
+    st.markdown("**Файли та параметри перевірки**")
     if documents:
         st.write(f'Обрано документів: **{len(documents)}**')
         st.caption(' · '.join(d['name'] for d in documents))
@@ -1189,9 +1187,7 @@ with st.expander("Файли та параметри перевірки",expande
                 document['component'] = component_options[selected_type]
 
     st.caption(
-        'За один пакет: до 8 документів по 15 МБ. '
-        'При великій кількості сторінок може знадобитися '
-        'повторне натискання для продовження незавершеного аналізу.'
+        'До 15 МБ на документ.'
     )
 
 
@@ -2123,11 +2119,7 @@ if start:
                             remaining.append(item)
 
                     for offset in range(0, len(remaining), 2):
-                        remaining_budget = MAX_VISUAL_PER_CLICK - visual_calls
-                        if remaining_budget <= 0:
-                            log_event('Досягнуто обмеження на кількість візуальних об’єктів за запуск.', 'warning')
-                            break
-                        batch = remaining[offset:offset + min(2, remaining_budget)]
+                        batch = remaining[offset:offset + 2]
                         visual_no = min(total_visual,
                                         len(review['visual_results']) + len(batch))
                         log_event(f'Візуальний пакет: {len(batch)} зображення; '
