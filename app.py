@@ -106,7 +106,7 @@ if not st.user.is_logged_in:
 ss = st.session_state
 def reset_inputs():
     for k in list(ss):
-        if k.startswith("subject_") or k in {"lesson_title","selected_review_tool","ui_grade","ui_kind","ui_mode","drive_item","review_ui"}:
+        if k.startswith("subject_") or k in {"lesson_title","selected_review_tool","selected_mode","general_choice","tot_choice","ui_grade","ui_kind","ui_mode","drive_item","review_ui"}:
             del ss[k]
     ss.ui_epoch=ss.get("ui_epoch",0)+1
 
@@ -121,7 +121,8 @@ with st.sidebar:
     with st.popover("Мої перевірки",icon=":material/layers:",use_container_width=True):
         st.caption("Запуски в цьому сеансі")
         history=st.empty()
-    with st.popover("Звіти",icon=":material/bar_chart:",use_container_width=True):
+    reports_panel = st.popover("Звіти",icon=":material/bar_chart:",use_container_width=True)
+    with reports_panel:
         folder_id=st.secrets.get("google_drive",{}).get("root_folder_id")
         if folder_id:
             st.link_button("Відкрити папку звітів",f"https://drive.google.com/drive/folders/{folder_id}")
@@ -1009,8 +1010,21 @@ with main:
         subject=b.selectbox("Навчальний предмет / курс",subjects,index=None,accept_new_options=True,placeholder="Оберіть або введіть",key=field) or ""
         kind=c.selectbox("Тип матеріалу",["Комплект матеріалів","Окремий урок","Навчальний посібник","Навчально-методичний посібник"],format_func=lambda v:"Комплект уроків" if v=="Комплект матеріалів" else v,key="ui_kind")
     with st.container(border=True,key="tz"):
-        st.subheader(":green[:material/description:] 2. Технічне завдання")
-        is_tot=st.radio("Технічне завдання",["Загальне ТЗ для навчальних матеріалів","ТЗ для матеріалів ТОТ"],label_visibility="collapsed",key="selected_review_tool").endswith("ТОТ")
+        st.subheader(":green[:material/description:] 2. Вид перевірки")
+        labels = {"general_tz":"Перевірка ТЗ (без ШІ)", "general_full":"Комплексна перевірка ТЗ та змісту з ШІ", "content":"Перевірка змісту з ШІ", "tot_tz":"Перевірка ТЗ (без ШІ)", "tot_full":"Комплексна перевірка ТЗ та змісту з ШІ"}
+        def select_mode(key):
+            if ss.get(key):
+                ss.selected_mode = ss[key]
+                ss["tot_choice" if key == "general_choice" else "general_choice"] = None
+        if "selected_mode" not in ss:
+            ss.selected_mode = "general_tz"
+        st.markdown("**Загальна перевірка навчальних матеріалів**")
+        st.radio("Загальна перевірка", ["general_tz","general_full","content"], index=["general_tz","general_full","content"].index(ss.selected_mode) if ss.selected_mode in ("general_tz","general_full","content") else None, format_func=labels.get, key="general_choice", on_change=select_mode, args=("general_choice",), label_visibility="collapsed")
+        st.divider()
+        st.markdown("**Перевірка навчальних матеріалів для ТОТ**")
+        st.radio("Перевірка ТОТ", ["tot_tz","tot_full"], index=["tot_tz","tot_full"].index(ss.selected_mode) if ss.selected_mode in ("tot_tz","tot_full") else None, format_func=labels.get, key="tot_choice", on_change=select_mode, args=("tot_choice",), label_visibility="collapsed")
+        review_mode = ss.selected_mode
+        is_tot = review_mode.startswith("tot_")
     upload=st.container(border=True)
 with guide:
     with st.container(border=True):
@@ -1060,13 +1074,18 @@ with upload:
     if uploads and not is_tot:
         lesson_title=st.text_input("Назва або номер уроку для звіту",key="lesson_title")
     if uploads and is_tot:
-        st.caption("ТОТ · номер уроку має бути в назві файлу або папки. За один запуск — до двох уроків.")
+        st.caption("ТОТ · номер уроку має бути в назві файлу або папки. ")
     items=([uploads] if mode=="ZIP-архів" else uploads) if uploads else []
-    signature=(grade,subject,kind,is_tot,lesson_title,mode,tuple((v.name,hashlib.sha256(v.getbuffer()).digest()) for v in items))
+    signature=(grade,subject,kind,review_mode,lesson_title,mode,tuple((v.name,hashlib.sha256(v.getbuffer()).digest()) for v in items))
     if ss.get("review_ui")!=signature:
         ss.pop("review_ui",None)
-    start=action.button("Продовжити перевірку" if "review_ui" in ss else "Розпочати перевірку",type="primary",disabled=not(subject.strip() and uploads),use_container_width=True)
+    progress_box=action.empty()
+    start=progress_box.button("Продовжити перевірку" if "review_ui" in ss else "Розпочати перевірку",type="primary",disabled=not(subject.strip() and uploads),use_container_width=True)
+def show_review_progress(value, text="Триває перевірка"):
+    value = max(0, min(100, int(value * 100)))
+    progress_box.markdown(f'<div role="progressbar" aria-valuenow="{value}" aria-valuemin="0" aria-valuemax="100" style="position:relative;background:#dcefe2;border-radius:8px;overflow:hidden;height:44px"><div style="position:absolute;inset:0 auto 0 0;width:{value}%;background:#078638"></div><div style="position:relative;text-align:center;line-height:44px;font-weight:700;color:#102d20;text-shadow:0 0 3px white">{text} · {value}%</div></div>', unsafe_allow_html=True)
 if start:
+    show_review_progress(0, "Підготовка")
     ss.review_ui=signature
     ss.runs=([f"{grade} клас · {subject} · {'ТОТ' if is_tot else 'Загальне ТЗ'} · {len(items)} файл(ів)"]+ss.get("runs",[]))[:20]
 history.write(ss.get("runs") and "\n\n".join(ss.runs) or "Запусків ще немає.")
@@ -1075,7 +1094,7 @@ if not subject.strip() or ("review_ui" not in ss and not tools_visible):
     st.stop()
 if is_tot:
     if "review_ui" in ss:
-        render_tot_tz_review(subject,grade,mode,uploads,show_step,start)
+        render_tot_tz_review(subject,grade,mode,uploads,show_step,start,use_ai=review_mode=="tot_full",progress_callback=show_review_progress)
     st.stop()
 try:
     documents, upload_notes = selected_documents(mode, uploads)
@@ -1572,7 +1591,7 @@ if 'batch_reviews' not in st.session_state:
     st.session_state.batch_reviews = {}
 
 # Стан кожного документа не змішується з іншими; перезапуск відбувається лише за зміни файлу / параметрів.
-active_keys = [d['key'] + ':' + str(grade) + ':' + subject for d in documents]
+active_keys = [d['key'] + ':' + str(grade) + ':' + subject + ':' + review_mode for d in documents]
 
 # Постійне збереження проміжних результатів перевірки.
 
@@ -1809,6 +1828,34 @@ if tools_visible:
             )
 
 
+if review_mode == "general_tz":
+    local_key = "local_tz_" + hashlib.sha256(repr(signature).encode()).hexdigest()
+    if start:
+        show_step(3)
+        rows = []
+        for i, doc in enumerate(documents, 1):
+            try:
+                raw = doc['file'].getvalue()
+                component = doc.get('component')
+                volume = check_file_volume(doc['name'], raw, component=component) if component else {'extent':count_extent(doc['name'],raw),'checks':[], 'note':'Тип не визначено'}
+                rows.append({'name':doc['name'],'volume':volume})
+            except Exception as exc:
+                rows.append({'name':doc['name'],'error':str(exc)})
+            ss[local_key] = rows
+            show_review_progress(i / max(1,len(documents)))
+    rows = ss.get(local_key, [])
+    if rows:
+        complete = len(rows)==len(documents) and not upload_notes and not any('error' in r for r in rows)
+        show_step(4 if complete else 3)
+        show_review_progress(len(rows)/max(1,len(documents)) if complete else min(.99,len(rows)/max(1,len(documents))), "Опрацювання завершено" if complete else "Частковий результат")
+        report = ["# Перевірка ТЗ без ШІ", "Перевірено лише реалізовані програмні вимоги. Інші критерії не оцінювалися."]
+        for r in rows:
+            report.append("## " + r['name'])
+            report.append(json.dumps(r.get('volume', {'error':r.get('error')}),ensure_ascii=False,indent=2,default=str))
+        report.extend(upload_notes)
+        st.download_button("Завантажити звіт", "\n\n".join(report).encode('utf-8'), file_name="technical_review.md")
+    st.stop()
+
 if start:
     api_key = st.secrets.get('GEMINI_API_KEY')
     if not api_key:
@@ -1818,12 +1865,13 @@ if start:
         run_had_errors = False
         run_started = time.monotonic()
         total_documents = len(documents)
-        overall = st.progress(0.0, text=f'Пакет: 0/{total_documents} документів завершено')
+        overall = None
+        show_review_progress(0)
 
         ss.diagnostic_events = []
         # Технічний журнал у налаштуваннях.
         show_step(3)
-        with st.status('Перевірка запущена — підготовка документів', expanded=False) as run_status:
+        with settings, st.status('Перевірка запущена — підготовка документів', expanded=False) as run_status:
             def log_event(label, level='info'):
                 elapsed = int(time.monotonic() - run_started)
                 timestamp = f'{elapsed // 60:02d}:{elapsed % 60:02d}'
@@ -1878,8 +1926,7 @@ if start:
                     if current_stage is not None:
                         current_stage.caption(label)
                     completed_before = sum(bool(ss.batch_reviews.get(k, {}).get('text_complete') and ss.batch_reviews.get(k, {}).get('visual_complete') and not ss.batch_reviews.get(k, {}).get('visual_limitations')) for k in active_keys[:index])
-                    overall.progress(min(0.99, (completed_before + fraction) / total_documents),
-                                     text=f'Документ {doc_no}/{total_documents} · {label}')
+                    show_review_progress(min(0.99, (completed_before + fraction) / total_documents))
 
                 try:
                     update_document(0.02, 'Читання документа та підготовка тексту…')
@@ -1950,34 +1997,38 @@ if start:
 
                   
                     # Фактичний обсяг файлу визначається програмно, без Gemini.
-                    file_bytes = doc['file'].getvalue()
-                    review['tz_volume'] = {
-                        'extent': count_extent(filename, file_bytes),
-                        'checks': [],
-                        'note': 'Тип матеріалу для перевірки ТЗ ще не визначено.',
-                    }
+                    if review_mode != "content":
+                        file_bytes = doc['file'].getvalue()
+                        review['tz_volume'] = {
+                            'extent': count_extent(filename, file_bytes),
+                            'checks': [],
+                            'note': 'Тип матеріалу для перевірки ТЗ ще не визначено.',
+                        }
                     
                    
-                    # Перевіряємо обсяг відповідно до типу,
-                    # який користувач вибрав для цього файлу.
-                    component = doc.get('component')
+                        # Перевіряємо обсяг відповідно до типу,
+                        # який користувач вибрав для цього файлу.
+                        component = doc.get('component')
 
-                    if component:
-                        review['tz_volume'] = check_file_volume(
-                            filename,
-                            file_bytes,
-                            component=component,
-                        )
+                        if component:
+                            review['tz_volume'] = check_file_volume(
+                                filename,
+                                file_bytes,
+                                component=component,
+                            )
 
                     
-                    log_event(
-                        f"Обсяг файлу: {review['tz_volume']['extent']['count']} "
-                        f"{review['tz_volume']['extent']['unit']}; "
-                        f"формат {review['tz_volume']['extent']['format']}."
-                        if review['tz_volume']['extent']['count'] is not None
-                        else 'Точну кількість сторінок DOCX не встановлено.',
-                        'info',
-                    )
+                        log_event(
+                            f"Обсяг файлу: {review['tz_volume']['extent']['count']} "
+                            f"{review['tz_volume']['extent']['unit']}; "
+                            f"формат {review['tz_volume']['extent']['format']}."
+                            if review['tz_volume']['extent']['count'] is not None
+                            else 'Точну кількість сторінок DOCX не встановлено.',
+                            'info',
+                        )
+
+                    else:
+                        review.pop("tz_volume", None)
 
                     total_text = len(review['chunks'])
                     total_saved = len(review['results'])
@@ -2227,7 +2278,7 @@ if start:
                 st.warning('Деталі доступні в налаштуваннях → Діагностика системи. Успішні частини залишено в сесії, '
                            'їх не потрібно перевіряти повторно.')
             elif all_complete and not upload_notes:
-                overall.progress(1.0, text=f'Пакет завершено: {total_documents}/{total_documents}')
+                show_review_progress(1.0, 'Перевірку завершено')
                 run_status.update(label='Комплексну перевірку пакета завершено',
                                   state='complete', expanded=False)
             else:
@@ -2245,7 +2296,7 @@ if documents:
         review = st.session_state.batch_reviews.get(key)
         if not review:
             continue
-        with st.expander(doc['name'],expanded=len(documents)==1):
+        with reports_panel, st.expander(doc['name'],expanded=False):
             volume = review.get('tz_volume')
             if volume:
                 extent = volume.get('extent', {})
@@ -2336,201 +2387,203 @@ if documents:
             mime='text/markdown',
         )
 
-        # Підготовка двох окремих звітів за уроком.
-        lesson_name = lesson_title.strip() or 'Урок без зазначеної назви'
+        if review_mode != "content":
+          with reports_panel:
+            # Підготовка двох окремих звітів за уроком.
+            lesson_name = lesson_title.strip() or 'Урок без зазначеної назви'
 
-        expert_parts = [
-            '# Комплексна перевірка навчальних матеріалів',
-            f'**Урок:** {lesson_name}',
-            f'**Предмет:** {subject}',
-            f'**Клас:** {grade}',
-            '**Статус:** Попередня перевірка ШІ',
-        ]
-        expert_parts.extend(combined)
+            expert_parts = [
+                '# Комплексна перевірка навчальних матеріалів',
+                f'**Урок:** {lesson_name}',
+                f'**Предмет:** {subject}',
+                f'**Клас:** {grade}',
+                '**Статус:** Попередня перевірка ШІ',
+            ]
+            expert_parts.extend(combined)
 
-        technical_parts = [
-            '# Перевірка відповідності технічному завданню',
-            f'**Урок:** {lesson_name}',
-            f'**Предмет:** {subject}',
-            f'**Клас:** {grade}',
-            '**Статус:** Часткова перевірка вимог ТЗ',
-        ]
+            technical_parts = [
+                '# Перевірка відповідності технічному завданню',
+                f'**Урок:** {lesson_name}',
+                f'**Предмет:** {subject}',
+                f'**Клас:** {grade}',
+                '**Статус:** Часткова перевірка вимог ТЗ',
+            ]
 
-        for doc, key in zip(documents, active_keys):
-            review = st.session_state.batch_reviews.get(key)
-            if not review:
-                continue
+            for doc, key in zip(documents, active_keys):
+                review = st.session_state.batch_reviews.get(key)
+                if not review:
+                    continue
 
-            technical_parts.append(f"## Файл: {doc['name']}")
+                technical_parts.append(f"## Файл: {doc['name']}")
 
-            component_labels = {
-                'worksheet': 'Робочий аркуш учнівства',
-                'presentation': 'Презентація',
-                'teacher_guide': 'Посібник учителя',
-            }
+                component_labels = {
+                    'worksheet': 'Робочий аркуш учнівства',
+                    'presentation': 'Презентація',
+                    'teacher_guide': 'Посібник учителя',
+                }
 
-            component = doc.get('component')
-            technical_parts.append(
-                f"**Тип матеріалу:** "
-                f"{component_labels.get(component, 'Не визначено')}"
-            )
-
-            tz_report = build_tz_report(review)
-
-            for section in tz_report['sections']:
+                component = doc.get('component')
                 technical_parts.append(
-                    f"### {section['heading']}"
+                    f"**Тип матеріалу:** "
+                    f"{component_labels.get(component, 'Не визначено')}"
                 )
 
-                for paragraph in section['paragraphs']:
-                    if isinstance(paragraph, dict):
-                        for label, value in paragraph.items():
-                            technical_parts.append(
-                                f"**{label}:** {value}"
-                            )
+                tz_report = build_tz_report(review)
+
+                for section in tz_report['sections']:
+                    technical_parts.append(
+                        f"### {section['heading']}"
+                    )
+
+                    for paragraph in section['paragraphs']:
+                        if isinstance(paragraph, dict):
+                            for label, value in paragraph.items():
+                                technical_parts.append(
+                                    f"**{label}:** {value}"
+                                )
                     
-                    else:
-                        technical_parts.append(str(paragraph))
+                        else:
+                            technical_parts.append(str(paragraph))
 
-        # Кнопки формування двох звітів за уроком.
-        st.markdown('### Звіти за уроком')
+            # Кнопки формування двох звітів за уроком.
+            st.markdown('### Звіти за уроком')
 
-        st.download_button(
-            'Звіт № 1 — комплексна перевірка уроку',
-            data='\n\n'.join(expert_parts).encode('utf-8'),
-            file_name='lesson_expert_report.md',
-            mime='text/markdown',
-            key='download_lesson_expert',
-        )
+            st.download_button(
+                'Звіт № 1 — комплексна перевірка уроку',
+                data='\n\n'.join(expert_parts).encode('utf-8'),
+                file_name='lesson_expert_report.md',
+                mime='text/markdown',
+                key='download_lesson_expert',
+            )
 
-        st.download_button(
-            'Звіт № 2 — відповідність ТЗ',
-            data='\n\n'.join(technical_parts).encode('utf-8'),
-            file_name='lesson_tz_report.md',
-            mime='text/markdown',
-            key='download_lesson_tz',
-        )
+            st.download_button(
+                'Звіт № 2 — відповідність ТЗ',
+                data='\n\n'.join(technical_parts).encode('utf-8'),
+                file_name='lesson_tz_report.md',
+                mime='text/markdown',
+                key='download_lesson_tz',
+            )
         
-        # Збереження двох звітів уроку в Google Drive
-        st.markdown("### Збереження в Google Drive")
+            # Збереження двох звітів уроку в Google Drive
+            st.markdown("### Збереження в Google Drive")
 
-        expert_text = "\n\n".join(expert_parts)
-        technical_text = "\n\n".join(technical_parts)
+            expert_text = "\n\n".join(expert_parts)
+            technical_text = "\n\n".join(technical_parts)
 
-        save_key = hashlib.sha256(
-            (
-                str(st.user.get("email", ""))
-                + "\0" + subject
-                + "\0" + str(grade)
-                + "\0" + lesson_name
-                + "\0" + expert_text
-                + "\0" + technical_text
-            ).encode("utf-8")
-        ).hexdigest()
+            save_key = hashlib.sha256(
+                (
+                    str(st.user.get("email", ""))
+                    + "\0" + subject
+                    + "\0" + str(grade)
+                    + "\0" + lesson_name
+                    + "\0" + expert_text
+                    + "\0" + technical_text
+                ).encode("utf-8")
+            ).hexdigest()
 
-        if "saved_google_reports" not in st.session_state:
-            st.session_state.saved_google_reports = {}
+            if "saved_google_reports" not in st.session_state:
+                st.session_state.saved_google_reports = {}
 
-        saved = st.session_state.saved_google_reports.setdefault(
-            save_key, {}
-        )
+            saved = st.session_state.saved_google_reports.setdefault(
+                save_key, {}
+            )
 
-        if st.button(
-            "Зберегти два звіти в Google Drive",
-            key="save_reports_google"
-        ):
-            if not subject.strip() or not lesson_title.strip():
-                st.error(
-                    "Спочатку вкажіть навчальний предмет "
-                    "і назву або номер уроку."
-                )
-            else:
-                try:
-                    access_token = st.user.tokens.get("access")
-
-                    if not access_token:
-                        raise ValueError(
-                            "Google access token недоступний."
-                        )
-
-                    credentials = Credentials(
-                        token=access_token
-                    )
-
-                    root_id = st.secrets[
-                        "google_drive"
-                    ]["root_folder_id"]
-
-                    if "folder_id" not in saved:
-                        saved["folder_id"] = create_lesson_folders(
-                            credentials,
-                            root_id,
-                            subject.strip(),
-                            grade,
-                            lesson_title.strip(),
-                        )
-
-                    folder_id = saved["folder_id"]
-
-                    metadata = {
-                        "Предмет": subject,
-                        "Клас": str(grade),
-                        "Урок": lesson_name,
-                    }
-
-                    expert_report = {
-                        "title": "Звіт № 1 — комплексна перевірка",
-                        "metadata": metadata,
-                        "sections": [
-                            {
-                                "heading": "Результати перевірки",
-                                "paragraphs": expert_parts,
-                            }
-                        ],
-                    }
-
-                    technical_report = {
-                        "title": "Звіт № 2 — відповідність ТЗ",
-                        "metadata": metadata,
-                        "sections": [
-                            {
-                                "heading": "Перевірені вимоги",
-                                "paragraphs": technical_parts,
-                            }
-                        ],
-                    }
-
-                    if "expert" not in saved:
-                        saved["expert"] = create_google_report(
-                            credentials, folder_id, expert_report
-                        )
-
-                    if "technical" not in saved:
-                        saved["technical"] = create_google_report(
-                            credentials, folder_id, technical_report
-                        )
-
-                    st.success(
-                        "Обидва звіти збережено в Google Drive."
-                    )
-
-                except Exception as exc:
+            if st.button(
+                "Зберегти два звіти в Google Drive",
+                key="save_reports_google"
+            ):
+                if not subject.strip() or not lesson_title.strip():
                     st.error(
-                        "Помилка збереження: "
-                        f"{type(exc).__name__}: {exc}"
+                        "Спочатку вкажіть навчальний предмет "
+                        "і назву або номер уроку."
                     )
+                else:
+                    try:
+                        access_token = st.user.tokens.get("access")
 
-        if saved.get("expert"):
-            st.link_button(
-                "Відкрити звіт № 1",
-                saved["expert"]
-            )
+                        if not access_token:
+                            raise ValueError(
+                                "Google access token недоступний."
+                            )
 
-        if saved.get("technical"):
-            st.link_button(
-                "Відкрити звіт № 2",
-                saved["technical"]
-            )
+                        credentials = Credentials(
+                            token=access_token
+                        )
+
+                        root_id = st.secrets[
+                            "google_drive"
+                        ]["root_folder_id"]
+
+                        if "folder_id" not in saved:
+                            saved["folder_id"] = create_lesson_folders(
+                                credentials,
+                                root_id,
+                                subject.strip(),
+                                grade,
+                                lesson_title.strip(),
+                            )
+
+                        folder_id = saved["folder_id"]
+
+                        metadata = {
+                            "Предмет": subject,
+                            "Клас": str(grade),
+                            "Урок": lesson_name,
+                        }
+
+                        expert_report = {
+                            "title": "Звіт № 1 — комплексна перевірка",
+                            "metadata": metadata,
+                            "sections": [
+                                {
+                                    "heading": "Результати перевірки",
+                                    "paragraphs": expert_parts,
+                                }
+                            ],
+                        }
+
+                        technical_report = {
+                            "title": "Звіт № 2 — відповідність ТЗ",
+                            "metadata": metadata,
+                            "sections": [
+                                {
+                                    "heading": "Перевірені вимоги",
+                                    "paragraphs": technical_parts,
+                                }
+                            ],
+                        }
+
+                        if "expert" not in saved:
+                            saved["expert"] = create_google_report(
+                                credentials, folder_id, expert_report
+                            )
+
+                        if "technical" not in saved:
+                            saved["technical"] = create_google_report(
+                                credentials, folder_id, technical_report
+                            )
+
+                        st.success(
+                            "Обидва звіти збережено в Google Drive."
+                        )
+
+                    except Exception as exc:
+                        st.error(
+                            "Помилка збереження: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+
+            if saved.get("expert"):
+                st.link_button(
+                    "Відкрити звіт № 1",
+                    saved["expert"]
+                )
+
+            if saved.get("technical"):
+                st.link_button(
+                    "Відкрити звіт № 2",
+                    saved["technical"]
+                )
 
 
 
