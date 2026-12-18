@@ -833,20 +833,7 @@ def _render_tot_tables(tables, notes):
         for note in dict.fromkeys(notes):
             st.write(note)
 
-def render_tot_tz_review():
-    st.title('Перевірка ТЗ для ТОТ')
-    st.caption('Пункт 3.2 · завантаження папками або ZIP · три таблиці · один рядок на урок')
-    st.warning('Для змістової перевірки текст файлів передається до Gemini API. Не завантажуйте матеріали без дозволу на таке передавання.')
-    subject = st.text_input('Навчальний предмет', key='tot_subject')
-    grade = st.selectbox('Клас', list(range(5, 13)), key='tot_grade')
-    mode = st.radio('Завантаження матеріалів', ['Папка', 'ZIP-архів'], horizontal=True, key='tot_source')
-    if mode == 'Папка':
-        uploads = st.file_uploader('Вибери папку з підпапками «Урок 1», «Урок 2»…',
-                                   type=['docx', 'pdf', 'pptx'],
-                                   accept_multiple_files='directory', key='tot_folder')
-    else:
-        uploads = st.file_uploader('Вибери ZIP із підпапками «Урок 1», «Урок 2»…',
-                                   type=['zip'], key='tot_zip')
+def render_tot_tz_review(subject, grade, mode, uploads, show_step):
     files, issues = _files(mode, uploads)
     recognized, problems = [], list(issues)
     for filename, raw in files:
@@ -931,7 +918,8 @@ def render_tot_tz_review():
             tables[table].sort(key=lambda x: int(x['Урок']))
         return tables, list(problems) + state.get('notes', [])
 
-    if st.button('Перевірити / продовжити пакет', type='primary', key='tot_run_bulk'):
+    if st.button('Розпочати або продовжити перевірку', type='primary', key='tot_run_bulk'):
+        show_step(3)
         try:
             # Preflight: do not spend Gemini tokens when persistent saving is unavailable.
             persist()
@@ -1069,11 +1057,12 @@ def render_tot_tz_review():
                 counter.empty()
                 if not halted:
                     st.success('Частину пакета завершено й збережено. '
-                               'Для незавершених компонентів та наступних уроків натисни «Перевірити / продовжити пакет».')
+                               'Для незавершених компонентів та наступних уроків натисни «Розпочати або продовжити перевірку».')
 
     # Show results even if Gemini failed or processing was interrupted.
     tables, notes = report_state()
     if any(tables.values()):
+        show_step(4)
         _render_tot_tables(tables, notes)
     st.download_button('Резервна копія прогресу (JSON)',
                        data=_checkpoint_download(state),
