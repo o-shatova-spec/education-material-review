@@ -720,33 +720,55 @@ def _fmt_color(v):
     return ''
 
 
-def _xlsx_bytes(tables, notes):
+def _xlsx_bytes(tables, notes, inventory=None):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    wb = Workbook()
+    files = wb.active
+    files.title = 'Облік матеріалів'
+    checks = wb.create_sheet('Відповідність ТЗ')
+    lessons = wb.create_sheet('Комплектність')
+    def append(ws, values):
+        ws.append(values)
+        for cell in ws[ws.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = 's'
+    append(files, ['Урок','Файл','Компонент','Формат','Обсяг','Одиниця','Примітка'])
+    append(checks, ['Урок','Файл','Пункт ТЗ','Вимога','Результат','Обґрунтування'])
+    append(lessons, ['Урок','Посібник','Робочий аркуш','Презентація','Комплектність'])
+    groups = defaultdict(dict)
+    for item in sorted(inventory or [], key=lambda r: (r[0] is None, r[0] or 0, r[1])):
+        append(files, item)
+    for component, rows in tables.items():
+        for row in rows:
+            lesson = row['Урок']
+            filename = row.get('Файл', '')
+            status = row.get('Формат', '')
+            groups[lesson][component] = ('Наявний' if filename else 'Не знайдено' if status == 'Не знайдено' else 'Не перевірено')
+            if not inventory and filename:
+                append(files, [lesson, filename, component, status, row.get('Обсяг', row.get('Слайди (мін. 10)')), None, None])
+            for criterion, value in row.items():
+                if criterion not in ('Предмет','Клас','Урок','Файл'):
+                    append(checks, [lesson,filename,None,criterion,value,None])
+    for lesson, group in sorted(groups.items()):
+        flags = [group.get(c,'Не знайдено') for c in ('Конспект','Робочий аркуш','Презентація')]
+        append(lessons,[lesson,*flags,'Повний серед опрацьованих' if all(f == 'Наявний' for f in flags) else 'Неповний / не завершено'])
+    for note in dict.fromkeys(notes):
+        append(checks,[None,None,None,'Примітка',None,str(note)])
+    for ws in wb:
+        ws.freeze_panes = 'A2'
+        ws.auto_filter.ref = ws.dimensions
+        for cell in ws[1]:
+            cell.font = Font(bold=True,color='FFFFFF')
+            cell.fill = PatternFill('solid',fgColor='245B78')
+        for col in ws.columns:
+            ws.column_dimensions[get_column_letter(col[0].column)].width = min(70,max(15,max(len(str(c.value or '')) for c in col)+2))
+        for row in ws.iter_rows(min_row=2):
+            for cell in row:
+                cell.alignment = Alignment(vertical='top',wrap_text=True)
     output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        for sheet, rows in tables.items():
-            df = pd.DataFrame(rows)
-            df.to_excel(writer, sheet_name=sheet, index=False)
-            ws = writer.sheets[sheet]
-            ws.freeze_panes = 'D2'
-            ws.auto_filter.ref = ws.dimensions
-            from openpyxl.styles import PatternFill, Font, Alignment
-            for cell in ws[1]:
-                cell.font = Font(bold=True)
-                cell.fill = PatternFill('solid', fgColor='DCE6F1')
-            for col in ws.columns:
-                letter = col[0].column_letter
-                ws.column_dimensions[letter].width = min(42, max(13, max(len(str(c.value or '')) for c in col[:60]) + 2))
-            for row in ws.iter_rows(min_row=2):
-                for cell in row:
-                    s = str(cell.value or '')
-                    if s == 'Ні' or s.startswith('Ні (') or re.search(r'\(−\d+\)', s) or 'відхил.' in s:
-                        cell.fill = PatternFill('solid', fgColor='F2A6A6')
-                    elif s.startswith('?') or s.endswith('*') or s in ('—', 'Частково', 'Не підтверджено'):
-                        cell.fill = PatternFill('solid', fgColor='FFF1C8')
-                    elif s == 'Так' or s.startswith('Так (') or '✓' in s:
-                        cell.fill = PatternFill('solid', fgColor='B7D9AE')
-                    cell.alignment = Alignment(vertical='center', wrap_text=True)
-        pd.DataFrame({'Примітки': notes or ['Немає']}).to_excel(writer, sheet_name='Примітки', index=False)
+    wb.save(output)
     return output.getvalue()
 
 
@@ -781,7 +803,7 @@ def _find_checkpoint(drive, folder, name):
     safe_name = name.replace("'", "\'")
     query = f"name = '{safe_name}' and '{folder}' in parents and trashed = false"
     response = drive.files().list(q=query, fields='nextPageToken,files(id,name)',
-                                  page_size=10, supportsAllDrives=True,
+                                  pageSize=100, supportsAllDrives=True,
                                   includeItemsFromAllDrives=True).execute()
     matches = response.get('files', [])
     if len(matches) > 1:
@@ -817,7 +839,7 @@ def _checkpoint_download(state):
     return json.dumps(state, ensure_ascii=False, indent=2).encode('utf-8')
 
 
-def _render_tot_tables(tables, notes):
+def _render_tot_tables(tables, notes, inventory=None):
     st.caption('Так — підтверджено перевіркою; Ні — встановлено невідповідність; '
                'Не підтверджено — доказів недостатньо; Частково — підтверджено частину вимоги. '
                'Змістові висновки ШІ ґрунтуються на перевірених цитатах та елементах слайдів.')
@@ -827,7 +849,7 @@ def _render_tot_tables(tables, notes):
             tab.dataframe(df.style.map(_fmt_color), hide_index=True,
                          use_container_width=True, height=min(510, 90 + 37 * len(df)))
     st.download_button('Завантажити три таблиці Excel',
-                       data=_xlsx_bytes(tables, notes),
+                       data=_xlsx_bytes(tables, notes, inventory),
                        file_name='perevirka_TZ_TOT.xlsx',
                        mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                        key='tot_download_xlsx')
@@ -850,8 +872,9 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
 
     ai_key = st.secrets.get('GEMINI_API_KEY', '') if use_ai else ''
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
-    st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
-               'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
+    if use_ai:
+        st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
+                   'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
     if not recognized or not subject.strip():
         return
 
@@ -914,15 +937,13 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                 tables[table].append(stored['row'])
         # Include absent components of a lesson as soon as any result is ready.
         for lesson in all_lessons:
-            if not any(int(r['Урок']) == lesson for rows in tables.values() for r in rows):
-                continue
             for title in tables:
                 if not any(int(r['Урок']) == lesson for r in tables[title]):
                     tables[title].append({'Предмет': subject.strip(), 'Клас': grade,
-                                          'Урок': lesson, 'Формат': 'Немає / не перевірено'})
+                                          'Урок': lesson, 'Формат': ('Не перевірено' if any(ln == lesson and {'teacher':'Конспект','worksheet':'Робочий аркуш','presentation':'Презентація'}[comp] == title for _, _, ln, comp in recognized) else 'Не знайдено')})
         for table in tables:
             tables[table].sort(key=lambda x: int(x['Урок']))
-        return tables, list(problems) + state.get('notes', [])
+        return tables, list(dict.fromkeys(list(problems) + state.get('notes', [])))
 
     if start:
         show_step(3)
@@ -934,7 +955,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
         extraction = st.empty()
         def progress(value, text=''):
             if progress_callback:
-                progress_callback(value)
+                progress_callback(value, text)
             else:
                 extraction.progress(value, text=text)
         for i, (fname, raw, lesson, component) in enumerate(recognized, 1):
@@ -950,6 +971,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                              if any(f'{lesson}|{comp}' not in state['files']
                                     for comp in grouped[lesson])]
         current_lessons = remaining_lessons
+        persist()
         if not current_lessons:
             extraction.empty()
             st.success('Усі доступні уроки вже опрацьовані; результати відновлено.')
@@ -973,6 +995,8 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                         options[0])
                     row = _base_row(subject.strip(), grade, lesson)
                     row['Файл'] = PurePosixPath(fname).name
+                    if component == 'teacher':
+                        row['Обсяг'] = f"{parsed['pages']} стор." if parsed['pages'] is not None else 'Не встановлено'
                     content = {key: ('?' if use_ai else 'Не оцінювалося') for key in CRITERIA[component]}
                     try:
                         ai_cache_key = hashlib.sha256((component + '\0' + ai_model + '\0' +
@@ -1064,7 +1088,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
     tables, notes = report_state()
     expected = {f'{lesson}|{component}' for _, _, lesson, component in recognized}
     pending = expected - set(state['files'])
-    if not pending and not problems:
+    if not pending and not problems and not issues:
         show_step(4)
         if progress_callback:
             progress_callback(1.0, 'Перевірку завершено')
@@ -1074,7 +1098,15 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
     if diagnostics:
         st.caption('Є технічні повідомлення. Деталі — у діагностиці. За недоступності Drive завантажте резервну копію.')
     if any(tables.values()):
-        _render_tot_tables(tables, notes)
+        inventory = []
+        for fname, raw in files:
+            lesson, component = _lesson(fname), _component(fname)
+            fmt = PurePosixPath(fname).suffix[1:].upper()
+            selected = state.get('files', {}).get(f'{lesson}|{component}', {})
+            is_selected = selected.get('file_hash') == hashlib.sha256(raw).hexdigest() and selected.get('row', {}).get('Файл') == PurePosixPath(fname).name
+            row = selected.get('row', {}) if is_selected else {}
+            inventory.append([lesson, fname, component or 'Не визначено', fmt, row.get('Обсяг', row.get('Слайди (мін. 10)')), 'слайди' if component == 'presentation' else 'сторінки', 'Основний опрацьований файл' if is_selected else 'Окремий результат не сформовано'])
+        _render_tot_tables(tables, notes, inventory)
     with st.expander('Діагностика'):
         for note in dict.fromkeys(diagnostics + problems):
             st.write(note)
