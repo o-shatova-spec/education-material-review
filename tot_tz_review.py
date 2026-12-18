@@ -40,8 +40,7 @@ MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 110 * 1024 * 1024
 MIN_SLIDES = 10
 MIN_WORKSHEET_PAGES = 1
-CHECKPOINT_VERSION = 3
-LESSONS_PER_CLICK = 2
+CHECKPOINT_VERSION = 4
 
 CRITERIA = {
     'teacher': [
@@ -330,7 +329,7 @@ def _check_evidence(fulltext, quote):
     return len(q) >= 12 and q in norm(fulltext)
 
 
-def _gemini_evaluate(text, component, api_key, model):
+def _gemini_evaluate_chunk(text, component, api_key, model):
     """Жорсткий контракт: лише буквальні цитати з вхідного документа.
 
     Кожен критерій має хоча б 1 доказовий фрагмент; багатотипність/рівні — 2.
@@ -356,7 +355,7 @@ def _gemini_evaluate(text, component, api_key, model):
         incoming = parsed.get('items', [])
     except GeminiOutputError:
         # The model failed to format output; do not mislabel any criterion as a failure.
-        return {name: 'Не підтверджено' for name in names}
+        raise
     result = {name: 'Не підтверджено' for name in names}
     for item in incoming:
         if not isinstance(item, dict):
@@ -374,6 +373,16 @@ def _gemini_evaluate(text, component, api_key, model):
     return result
 
 
+
+
+def _gemini_evaluate(text, component, api_key, model):
+    result = {name: 'Не підтверджено' for name in CRITERIA[component]}
+    for start in range(0, len(text), 65000):
+        chunk = text[max(0, start - 1000):start + 65000]
+        for name, status in _gemini_evaluate_chunk(chunk, component, api_key, model).items():
+            if status == 'Так':
+                result[name] = status
+    return result
 
 
 class SlideRenderingError(RuntimeError):
@@ -587,8 +596,7 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
         try:
             points = _teacher_key_points(teacher_text, api_key, model)
         except GeminiOutputError:
-            points = []
-            state['points_error'] = 'Не вдалося отримати структурований перелік ключових моментів.'
+            raise
         state['points'] = points
         if checkpoint:
             checkpoint()
@@ -622,12 +630,7 @@ def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
         try:
             response = _gemini_json(parts, api_key, model, expected='visual')
         except GeminiOutputError:
-            # Model formatting error is not a TЗ violation. Keep all previous batches.
-            batch_results[batch_id] = {'links': [], 'supports': False,
-                                       'error': 'Не отримано структурованої відповіді Gemini'}
-            if checkpoint:
-                checkpoint()
-            continue
+            raise
         valid = []
         for link in response.get('links', []):
             if not isinstance(link, dict):
@@ -843,8 +846,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
             continue
         recognized.append((filename, raw, lesson, component))
     st.caption(f'Знайдено файлів: {len(files)}; розпізнано: {len(recognized)}; зауважень: {len(problems)}')
-    for note in problems[:15]:
-        st.warning(note)
+    diagnostics = []
 
     ai_key = st.secrets.get('GEMINI_API_KEY', '')
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
@@ -867,7 +869,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
             st.session_state[checkpoint_key] = state
             st.session_state[checkpoint_id_key] = remote_id
         except Exception as exc:
-            st.warning('Не вдалося відновити контрольну точку Google Drive: ' + str(exc))
+            diagnostics.append('Не вдалося відновити контрольну точку Google Drive: ' + str(exc))
             st.session_state[checkpoint_key] = {
                 'version': CHECKPOINT_VERSION, 'files': {}, 'visual': {}, 'notes': []}
             st.session_state[checkpoint_id_key] = None
@@ -887,17 +889,22 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
             complete.append(lesson)
     st.write(f'Збережено результатів за компонентами: **{len(done)}**; '
              f'повністю завершено уроків: **{len(complete)}/{len(all_lessons)}**.')
-    st.caption(f'За один запуск — до {LESSONS_PER_CLICK} уроків, щоб можна було '
-               'переглядати результати й продовжувати після обмеження Gemini.')
 
     def persist():
         nonlocal state
         # Update session first; never discard valid progress on temporary Drive error.
         st.session_state[checkpoint_key] = state
-        drive, folder = _drive_connection()
-        file_id = st.session_state[checkpoint_id_key]
-        new_id = _save_checkpoint(drive, folder, name, file_id, state)
-        st.session_state[checkpoint_id_key] = new_id
+        try:
+            drive, folder = _drive_connection()
+            file_id = st.session_state[checkpoint_id_key]
+            if not file_id:
+                file_id = _find_checkpoint(drive, folder, name)
+            new_id = _save_checkpoint(drive, folder, name, file_id, state)
+            st.session_state[checkpoint_id_key] = new_id
+        except Exception as exc:
+            note = 'Google Drive: прогрес збережено лише в поточній сесії. ' + str(exc)
+            if note not in diagnostics:
+                diagnostics.append(note)
 
     def report_state():
         tables = {'Конспект': [], 'Робочий аркуш': [], 'Презентація': []}
@@ -919,150 +926,147 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
 
     if start:
         show_step(3)
-        try:
-            # Preflight: do not spend Gemini tokens when persistent saving is unavailable.
-            persist()
-        except Exception as exc:
-            st.error('Запуск зупинено до звернень до Gemini: немає надійного '
-                     'збереження на Google Drive. ' + str(exc))
+        persist()
+        if not ai_key:
+            st.error('GEMINI_API_KEY не налаштовано; змістову перевірку не запускали.')
+            return
+        grouped = defaultdict(lambda: defaultdict(list))
+        extraction = st.progress(0, text='Підготовка локальних файлів')
+        for i, (fname, raw, lesson, component) in enumerate(recognized, 1):
+            try:
+                parsed = _cached_extract(fname, raw, component)
+                grouped[lesson][component].append((fname, parsed, raw))
+            except Exception as exc:
+                state.setdefault('notes', []).append(
+                    f'{fname}: помилка читання: {type(exc).__name__}: {exc}')
+            extraction.progress(i / len(recognized),
+                                text=f'Підготовлено {i}/{len(recognized)} файлів (без Gemini)')
+        extraction.empty()
+        remaining_lessons = [lesson for lesson in sorted(grouped)
+                             if any(f'{lesson}|{comp}' not in state['files']
+                                    for comp in grouped[lesson])]
+        current_lessons = remaining_lessons
+        if not current_lessons:
+            st.success('Усі доступні уроки вже опрацьовані; результати відновлено.')
         else:
-            if not ai_key:
-                st.error('GEMINI_API_KEY не налаштовано; змістову перевірку не запускали.')
-                return
-            grouped = defaultdict(lambda: defaultdict(list))
-            extraction = st.progress(0, text='Підготовка локальних файлів')
-            for i, (fname, raw, lesson, component) in enumerate(recognized, 1):
-                try:
-                    parsed = _cached_extract(fname, raw, component)
-                    grouped[lesson][component].append((fname, parsed, raw))
-                except Exception as exc:
-                    state.setdefault('notes', []).append(
-                        f'{fname}: помилка читання: {type(exc).__name__}: {exc}')
-                extraction.progress(i / len(recognized),
-                                    text=f'Підготовлено {i}/{len(recognized)} файлів (без Gemini)')
-            extraction.empty()
-            remaining_lessons = [lesson for lesson in sorted(grouped)
-                                 if any(f'{lesson}|{comp}' not in state['files']
-                                        for comp in grouped[lesson])]
-            current_lessons = remaining_lessons[:LESSONS_PER_CLICK]
-            if not current_lessons:
-                st.success('Усі доступні уроки вже опрацьовані; результати відновлено.')
-            else:
-                counter = st.progress(0, text='Перевірка критеріїв Gemini')
-                halted = False
-                for lesson_index, lesson in enumerate(current_lessons):
-                    for component, title in [('teacher', 'Конспект'),
-                                             ('worksheet', 'Робочий аркуш'),
-                                             ('presentation', 'Презентація')]:
-                        options = grouped[lesson].get(component, [])
-                        if not options:
-                            continue
-                        fkey = f'{lesson}|{component}'
-                        if fkey in state['files']:
-                            continue
-                        favorite = '.pptx' if component == 'presentation' else '.docx'
-                        fname, parsed, raw = next(
-                            ((n, r, b) for n, r, b in options if n.lower().endswith(favorite)),
-                            options[0])
-                        row = _base_row(subject.strip(), grade, lesson)
-                        row['Файл'] = PurePosixPath(fname).name
-                        content = {key: '?' for key in CRITERIA[component]}
+            counter = st.progress(0, text='Перевірка критеріїв Gemini')
+            halted = False
+            for lesson_index, lesson in enumerate(current_lessons):
+                for component, title in [('teacher', 'Конспект'),
+                                         ('worksheet', 'Робочий аркуш'),
+                                         ('presentation', 'Презентація')]:
+                    options = grouped[lesson].get(component, [])
+                    if not options:
+                        continue
+                    fkey = f'{lesson}|{component}'
+                    if fkey in state['files']:
+                        continue
+                    favorite = '.pptx' if component == 'presentation' else '.docx'
+                    fname, parsed, raw = next(
+                        ((n, r, b) for n, r, b in options if n.lower().endswith(favorite)),
+                        options[0])
+                    row = _base_row(subject.strip(), grade, lesson)
+                    row['Файл'] = PurePosixPath(fname).name
+                    content = {key: '?' for key in CRITERIA[component]}
+                    try:
+                        ai_cache_key = hashlib.sha256((component + '\0' + ai_model + '\0' +
+                                                       parsed['text']).encode('utf-8')).hexdigest()
+                        state.setdefault('ai_cache', {})
+                        if ai_cache_key in state['ai_cache']:
+                            content = state['ai_cache'][ai_cache_key]
+                        elif ai_key and parsed['text'].strip() and component != 'presentation':
+                            content = _cached_ai(parsed['text'], component, ai_key, ai_model)
+                            state['ai_cache'][ai_cache_key] = content
+                            persist()  # Save the completed Gemini call immediately.
+                        _apply_result(row, component, parsed, content)
+                        if component == 'presentation':
+                            teacher_options = grouped[lesson].get('teacher', [])
+                            teacher_text = ''
+                            if teacher_options:
+                                preferred = next(((n, r, b) for n, r, b in teacher_options
+                                                  if n.lower().endswith('.docx')),
+                                                 teacher_options[0])
+                                teacher_text = preferred[1].get('text', '')
+                            if ai_key and teacher_text:
+                                visual_key = hashlib.sha256((ai_model + '\0' +
+                                    hashlib.sha256(raw).hexdigest() + '\0' +
+                                    hashlib.sha256(teacher_text.encode('utf-8')).hexdigest()
+                                    ).encode('utf-8')).hexdigest()
+                                vstate = state.setdefault('visual', {}).setdefault(visual_key, {})
+                                # PPTX: спершу беремо PDF-версію ТОГО САМОГО уроку.
+                                # Число слайдів/16:9 у таблиці лишається виміряним з PPTX.
+                                # PDF — тільки джерело зображень для візуальної перевірки.
+                                visual_name, visual_raw = fname, raw
+                                if fname.lower().endswith('.pptx'):
+                                    pdf_pair = _matching_pdf_presentation(
+                                        options, fname, parsed.get('slides'))
+                                    if pdf_pair:
+                                        visual_name, _, visual_raw = pdf_pair
+                                        state.setdefault('notes', []).append(
+                                            f'Урок {lesson}: візуальну перевірку презентації '
+                                            f'проведено за PDF «{PurePosixPath(visual_name).name}»; '
+                                            'число слайдів установлено за PPTX. '
+                                            'Тотожність змісту двох версій автоматично не доведена.')
+                                try:
+                                    visual, purpose, evidence = _verify_visuals(
+                                        visual_name, visual_raw, teacher_text, subject.strip(), grade,
+                                        ai_key, ai_model, state=vstate, checkpoint=persist)
+                                except SlideRenderingError:
+                                    raise
+                                row['Візуалізація ключових моментів'] = visual
+                                row['Підтримка заняття / відеоуроку'] = purpose
+                                state.setdefault('notes', []).extend(
+                                    f'Урок {lesson} · {fname}: {n}' for n in evidence)
+                        state['files'][fkey] = {'table': title, 'row': row,
+                                                'file_hash': hashlib.sha256(raw).hexdigest()}
+                        persist()
+                    except (GeminiTransientError, GeminiOutputError, SlideRenderingError) as exc:
+                        # Збережені відповіді не повторюємо. Цей компонент лишається
+                        # незавершеним; наступні компоненти та уроки перевіряємо далі.
+                        note = f'Урок {lesson}, {title}: {exc}'
+                        diagnostics.append(note)
+                        notes = state.setdefault('notes', [])
+                        if note not in notes:
+                            notes.append(note)
+                        # Зберігаємо вже завершені частини, але НЕ створюємо
+                        # state[files][fkey], щоб не позначати компонент готовим.
                         try:
-                            ai_cache_key = hashlib.sha256((component + '\0' + ai_model + '\0' +
-                                                           parsed['text']).encode('utf-8')).hexdigest()
-                            state.setdefault('ai_cache', {})
-                            if ai_cache_key in state['ai_cache']:
-                                content = state['ai_cache'][ai_cache_key]
-                            elif ai_key and parsed['text'].strip() and component != 'presentation':
-                                content = _cached_ai(parsed['text'], component, ai_key, ai_model)
-                                state['ai_cache'][ai_cache_key] = content
-                                persist()  # Save the completed Gemini call immediately.
-                            _apply_result(row, component, parsed, content)
-                            if component == 'presentation':
-                                teacher_options = grouped[lesson].get('teacher', [])
-                                teacher_text = ''
-                                if teacher_options:
-                                    preferred = next(((n, r, b) for n, r, b in teacher_options
-                                                      if n.lower().endswith('.docx')),
-                                                     teacher_options[0])
-                                    teacher_text = preferred[1].get('text', '')
-                                if ai_key and teacher_text:
-                                    visual_key = hashlib.sha256((ai_model + '\0' +
-                                        hashlib.sha256(raw).hexdigest() + '\0' +
-                                        hashlib.sha256(teacher_text.encode('utf-8')).hexdigest()
-                                        ).encode('utf-8')).hexdigest()
-                                    vstate = state.setdefault('visual', {}).setdefault(visual_key, {})
-                                    # PPTX: спершу беремо PDF-версію ТОГО САМОГО уроку.
-                                    # Число слайдів/16:9 у таблиці лишається виміряним з PPTX.
-                                    # PDF — тільки джерело зображень для візуальної перевірки.
-                                    visual_name, visual_raw = fname, raw
-                                    if fname.lower().endswith('.pptx'):
-                                        pdf_pair = _matching_pdf_presentation(
-                                            options, fname, parsed.get('slides'))
-                                        if pdf_pair:
-                                            visual_name, _, visual_raw = pdf_pair
-                                            state.setdefault('notes', []).append(
-                                                f'Урок {lesson}: візуальну перевірку презентації '
-                                                f'проведено за PDF «{PurePosixPath(visual_name).name}»; '
-                                                'число слайдів установлено за PPTX. '
-                                                'Тотожність змісту двох версій автоматично не доведена.')
-                                    try:
-                                        visual, purpose, evidence = _verify_visuals(
-                                            visual_name, visual_raw, teacher_text, subject.strip(), grade,
-                                            ai_key, ai_model, state=vstate, checkpoint=persist)
-                                    except SlideRenderingError as exc:
-                                        # Пошкодження/збій LibreOffice не перериває інші уроки.
-                                        # Не видаємо технічну помилку за невідповідність ТЗ.
-                                        visual, purpose = '?', '?'
-                                        evidence = [
-                                            'Візуальний аналіз НЕ виконано: ' + str(exc),
-                                            'Підрахунок слайдів PPTX і перевірка 16:9 залишаються чинними.'
-                                        ]
-                                    row['Візуалізація ключових моментів'] = visual
-                                    row['Підтримка заняття / відеоуроку'] = purpose
-                                    state.setdefault('notes', []).extend(
-                                        f'Урок {lesson} · {fname}: {n}' for n in evidence)
-                            state['files'][fkey] = {'table': title, 'row': row,
-                                                    'file_hash': hashlib.sha256(raw).hexdigest()}
                             persist()
-                        except GeminiTransientError as exc:
-                            # Збережені відповіді не повторюємо. Цей компонент лишається
-                            # незавершеним; наступні компоненти та уроки перевіряємо далі.
-                            note = f'Урок {lesson}, {title}: {exc}'
-                            st.warning(note + ' Інші компоненти продовжуємо перевіряти.')
-                            notes = state.setdefault('notes', [])
-                            if note not in notes:
-                                notes.append(note)
-                            # Зберігаємо вже завершені частини, але НЕ створюємо
-                            # state[files][fkey], щоб не позначати компонент готовим.
-                            try:
-                                persist()
-                            except Exception as save_exc:
-                                halted = True
-                                st.error('Не вдалося зберегти контрольну точку: ' + str(save_exc))
-                                break
-                            continue
-                        except Exception as exc:
+                        except Exception as save_exc:
                             halted = True
-                            st.error(f'Урок {lesson}, {title}: перевірку призупинено: '
-                                     f'{type(exc).__name__}: {exc}. '
-                                     'Успішні частини залишилися в контрольній точці.')
+                            st.error('Не вдалося зберегти контрольну точку: ' + str(save_exc))
                             break
-                    counter.progress((lesson_index + 1) / len(current_lessons),
-                                     text=f'Перевірено уроків у цьому запуску: '
-                                          f'{lesson_index + 1}/{len(current_lessons)}')
-                    if halted:
+                        continue
+                    except Exception as exc:
+                        halted = True
+                        st.error(f'Урок {lesson}, {title}: перевірку призупинено: '
+                                 f'{type(exc).__name__}: {exc}. '
+                                 'Успішні частини залишилися в контрольній точці.')
                         break
-                counter.empty()
-                if not halted:
-                    st.success('Частину пакета завершено й збережено. '
-                               'Для незавершених компонентів та наступних уроків натисни «Розпочати або продовжити перевірку».')
+                counter.progress((lesson_index + 1) / len(current_lessons),
+                                 text=f'Перевірено уроків у цьому запуску: '
+                                      f'{lesson_index + 1}/{len(current_lessons)}')
+                if halted:
+                    break
+            counter.empty()
+
 
     # Show results even if Gemini failed or processing was interrupted.
     tables, notes = report_state()
-    if any(tables.values()):
+    expected = {f'{lesson}|{component}' for _, _, lesson, component in recognized}
+    pending = expected - set(state['files'])
+    if not pending and not problems:
         show_step(4)
+        st.success('Перевірку пакета завершено.')
+    elif start or any(tables.values()):
+        st.warning(f'Перевірка неповна: залишилось компонентів — {len(pending)}; проблеми з файлами — {len(problems)}.')
+    if diagnostics:
+        st.caption('Є технічні повідомлення. Деталі — у діагностиці. За недоступності Drive завантажте резервну копію.')
+    if any(tables.values()):
         _render_tot_tables(tables, notes)
+    with st.expander('Діагностика'):
+        for note in dict.fromkeys(diagnostics + problems):
+            st.write(note)
     with st.expander('Збереження прогресу'):
         st.download_button('Резервна копія прогресу (JSON)',
                        data=_checkpoint_download(state),
