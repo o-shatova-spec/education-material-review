@@ -8,7 +8,8 @@
 import base64
 import json
 import re
-import time
+import hashlib
+from copy import deepcopy
 from io import BytesIO
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -20,7 +21,7 @@ import pymupdf
 from agent import API_URL, MODEL
 from gemini_limits import wait_for_request_slot
 
-MAX_ITEMS = 80  # захист від необмеженої кількості запитів
+MAX_ITEMS = None  # Усі об'єкти, без обрізання документа на 80-му.
 MAX_INLINE_BYTES = 3_000_000
 
 
@@ -84,11 +85,7 @@ def collect_visual_items(file):
 
     if name.endswith('.pdf'):
         with pymupdf.open(stream=data, filetype='pdf') as pdf:
-            total = len(pdf)
             for i, page in enumerate(pdf):
-                if len(items) >= MAX_ITEMS:
-                    notes.append(f'PDF має {total} сторінок; за один документ передбачено максимум {MAX_ITEMS}.')
-                    break
                 # Візуалізація ЦІЛОЇ сторінки включає векторні об'єкти й підписи.
                 pix = page.get_pixmap(matrix=pymupdf.Matrix(1.25, 1.25), alpha=False)
                 image = pix.tobytes('jpeg', jpg_quality=65)
@@ -108,9 +105,6 @@ def collect_visual_items(file):
                 members = sorted(n for n in archive.namelist()
                                  if n.startswith('word/media/') and not n.endswith('/'))
                 for i, path in enumerate(members, 1):
-                    if len(items) >= MAX_ITEMS:
-                        notes.append(f'У DOCX більше ніж {MAX_ITEMS} зображень; решту не передано.')
-                        break
                     ext = path.rsplit('.', 1)[-1].lower() if '.' in path else ''
                     mime = {'png': 'image/png', 'jpg': 'image/jpeg',
                             'jpeg': 'image/jpeg', 'webp': 'image/webp'}.get(ext)
@@ -161,121 +155,6 @@ def collect_visual_items(file):
 
     return items, notes
 
-
-def review_visual_item(item, subject, grade, api_key, model=MODEL, notify=None):
-    """Надсилає справжнє зображення до Gemini (inline_data) й повертає структуровану оцінку."""
-    if not api_key:
-        raise ValueError('Не знайдено GEMINI_API_KEY у Streamlit Secrets.')
-
-    prompt = (
-        'Ти — аналітик попередньої візуальної експертизи навчальних матеріалів. '
-        'ЗОБРАЖЕННЯ, яке передано в цьому запиті, є джерелом для аналізу. '
-        'Оціни лише фактично видимі карти, схеми, графіки, фотографії, підписи, '
-        'одиниці вимірювання, умовні позначення, візуальну читабельність і '
-        'відповідність ілюстрацій навчальному контексту. '
-        'Перевір очевидні внутрішні суперечності між графікою та текстом. '
-        'Якщо на сторінці немає змістових графічних елементів, поверни статус '
-        '"Немає візуальних об’єктів". НЕ роби повну мовну експертизу тексту. '
-        'Не заявляй, що перевірив географічні кордони, статистичні показники, '
-        'факти або ліцензії за офіційними зовнішніми джерелами: їх не надано. '
-        'Для сумнівних наукових фактів використовуй "Потребує перевірки". '
-        'Виявлення проблеми має спиратися на ВИДИМИЙ елемент. '
-        'Якщо об’єкт нечитабельний, повідом про це, а не вигадуй. '
-        'Статус "Не виявлено" означає лише, що в межах доступного зображення '
-        'не помічено проблем, а не офіційну відповідність стандартам. '
-        'Поверни ЛИШЕ JSON (без ```), точно з полями: '
-        '{"status":"Виявлено|Не виявлено|Потребує перевірки|Немає візуальних об’єктів",'
-        '"summary":"короткий висновок",'
-        '"findings":[{"object":"що саме зображено",'
-        '"issue":"точна візуальна проблема або сумнів",'
-        '"recommendation":"що виправити або звірити",'
-        '"status":"Виявлено|Потребує перевірки"}]}. '
-        'Список findings = [] якщо немає конкретних зауважень. '
-        f'Предмет: {subject or "не зазначено"}. Клас: {grade}. '
-        f'Місце: {item["location"]}. '
-        f'Витягнутий текст сторінки (для контексту, може бути неповним): '
-        f'{item["context"][:2600]}'
-    )
-    payload = {
-        'contents': [{'role': 'user', 'parts': [
-            {'text': prompt},
-            {'inline_data': {'mime_type': item['mime_type'],
-                             'data': base64.b64encode(item['data']).decode('ascii')}}
-        ]}],
-        'generationConfig': {'temperature': 0.1, 'maxOutputTokens': 1800},
-    }
-    request = Request(
-        f'{API_URL}/{model}:generateContent',
-        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-        headers={'x-goog-api-key': api_key, 'Content-Type': 'application/json'},
-        method='POST',
-    )
-    # Тимчасові збої сервера (5xx): обмежені повтори із затримкою.
-    # HTTP 429, проблеми ключа та 404 не повторюємо автоматично.
-    delays = (1.5, 4.0)
-    for attempt in range(len(delays) + 1):
-        if notify:
-            notify('request', attempt + 1, len(delays) + 1, None)
-        
-        try:
-            wait_for_request_slot()
-            with urlopen(request, timeout=120) as response:
-                result = json.load(response)
-
-            if notify:
-                notify('success', attempt + 1, len(delays) + 1, None)
-            break
-        except HTTPError as exc:
-            if exc.code in (500, 502, 503, 504) and attempt < len(delays):
-                if notify:
-                    notify('retry', attempt + 1, len(delays) + 1, f'HTTP {exc.code}')
-                time.sleep(delays[attempt])
-                continue
-            if exc.code == 429:
-                raise RuntimeError('Вичерпано квоту Gemini API (HTTP 429).') from None
-            if exc.code in (401, 403):
-                raise RuntimeError('Немає доступу до Gemini API (HTTP 401/403).') from None
-            if exc.code == 404:
-                raise RuntimeError(f'Модель {model} не знайдено (HTTP 404).') from None
-            if notify:
-                notify('failed', attempt + 1, len(delays) + 1, f'HTTP {exc.code}')
-            raise RuntimeError(f'Помилка Gemini API: HTTP {exc.code}.') from None
-        except (URLError, TimeoutError):
-            if attempt < len(delays):
-                if notify:
-                    notify('retry', attempt + 1, len(delays) + 1, 'Помилка з’єднання або тайм-аут')
-                time.sleep(delays[attempt])
-                continue
-            if notify:
-                notify('failed', attempt + 1, len(delays) + 1, 'Помилка з’єднання або тайм-аут')
-            raise RuntimeError('Проблема з підключенням до Gemini API.') from None
-
-    candidates = result.get('candidates') or []
-    parts = ((candidates[0].get('content') or {}).get('parts') or []) if candidates else []
-    text = '\n'.join(p.get('text', '') for p in parts if isinstance(p, dict)).strip()
-    if not text:
-        raise RuntimeError('Gemini не повернув текст візуальної експертизи.')
-    cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', text, flags=re.I).strip()
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        return {'status': 'Потребує перевірки',
-                'summary': 'Модель повернула неструктурований висновок; потрібна ручна перевірка.',
-                'findings': [{'object': 'Зображення', 'issue': text[:1200],
-                              'recommendation': 'Перевірити повідомлення моделі.',
-                              'status': 'Потребує перевірки'}]}
-    if not isinstance(parsed, dict):
-        raise RuntimeError('Gemini повернув некоректний формат візуальної експертизи.')
-    valid = {'Виявлено', 'Не виявлено', 'Потребує перевірки', 'Немає візуальних об’єктів'}
-    status = str(parsed.get('status', 'Потребує перевірки'))
-    if status not in valid:
-        status = 'Потребує перевірки'
-    findings = parsed.get('findings') if isinstance(parsed.get('findings'), list) else []
-    findings = [f for f in findings if isinstance(f, dict)][:20]
-    if findings and status in ('Не виявлено', 'Немає візуальних об’єктів'):
-        status = 'Потребує перевірки'
-    return {'status': status, 'summary': str(parsed.get('summary', ''))[:1800],
-            'findings': findings}
 
 # ------------------ ПРЕЗЕНТАЦІЇ PPTX ------------------
 # Обробляємо структуру PowerPoint через стандартну бібліотеку Python,
@@ -413,7 +292,7 @@ def _pptx_visual_items(data, max_items):
 
                     mime = optimized_mime
 
-                    if len(items) >= max_items:
+                    if max_items is not None and len(items) >= max_items:
                         notes.append(f'PPTX: перевищено ліміт {max_items} зображень, решту пропущено.')
                         return items, notes
                     images_found = True
@@ -430,130 +309,257 @@ def _pptx_visual_items(data, max_items):
     return items, notes
 
 
-# Оптимізація: кілька незалежних візуальних об'єктів в одному запиті.
-# Усі об'єкти передаються фактично; висновок повертається ОКРЕМО для кожного.
-def review_visual_batch(items, subject, grade, api_key, model=MODEL, notify=None):
-    """Аналізує 1–2 об'єкти за один виклик Gemini; повертає {id: результат}.
+# Візуальний аналіз одного або двох зображень за один запит.
+# Кешуються тільки валідні відповіді, окремо для кожного зображення.
+_VISUAL_CACHE_KEY = "_visual_validated_item_cache_v1"
+_VISUAL_INSTRUCTIONS = (
+    'Ти — аналітик попередньої візуальної експертизи навчальних матеріалів. '
+    'У запиті одне або два справжні зображення з окремими ідентифікаторами. '
+    'Для КОЖНОГО зображення окремо оціни лише фактично видимі карти, схеми, '
+    'графіки, діаграми, фотографії, підписи, осі, одиниці вимірювання, '
+    'умовні позначення, читабельність, верстку, відповідність ілюстрацій '
+    'навчальному контексту та очевидні внутрішні суперечності графіки і тексту. '
+    'Не пропускай зображення, не змішуй зауваження. Не здійснюй повну мовну '
+    'експертизу. Не вигадуй зображень, фактів, джерел, нормативних посилань. '
+    'Не заявляй, що звірив кордони, статистику, факти або ліцензії з офіційними '
+    'зовнішніми джерелами: їх не надано. Сумнівні зовнішні або наукові '
+    'факти позначай «Потребує перевірки». Кожна проблема має спиратися '
+    'на видимий елемент. Якщо об’єкт нечитабельний, прямо повідом про це. '
+    'Якщо змістових графічних елементів немає, статус '
+    '«Немає візуальних об’єктів». Статус «Не виявлено» означає тільки, '
+    'що в доступному зображенні не помічено проблем, а не офіційну відповідність. '
+    'Поверни ЛИШЕ валідний JSON-об’єкт: '
+    '{"results":[{"id":"ідентифікатор",'
+    '"status":"Виявлено|Не виявлено|Потребує перевірки|Немає візуальних об’єктів",'
+    '"summary":"короткий висновок",'
+    '"findings":[{"object":"що саме зображено",'
+    '"issue":"точна видима проблема чи сумнів",'
+    '"recommendation":"що виправити або звірити",'
+    '"status":"Виявлено|Потребує перевірки"}]}]}. '
+    'У results має бути рівно один запис для кожного переданого ідентифікатора. '
+    'Список findings=[] якщо немає конкретних зауважень.'
+)
 
-    За некоректної відповіді не вигадує результатів: викликає помилку і
-    залишає пакет незавершеним для подальшої перевірки.
-    """
-    if not items:
-        return {}
-    if len(items) == 1:
-        return {items[0]['id']: review_visual_item(
-            items[0], subject, grade, api_key, notify=notify)}
-    if len(items) > 2:
-        raise ValueError('Один візуальний пакет — максимум два зображення.')
-    if not api_key:
-        raise ValueError('Не знайдено GEMINI_API_KEY у Streamlit Secrets.')
+_STATUSES = {
+    'Виявлено', 'Не виявлено', 'Потребує перевірки',
+    'Немає візуальних об’єктів'
+}
+_FINDING_STATUSES = {'Виявлено', 'Потребує перевірки'}
 
+
+def _session_visual_cache():
+    """Не переносити відповіді між авторизованими користувачами."""
+    try:
+        import streamlit as st
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        if get_script_run_ctx() is not None:
+            user = getattr(st, 'user', None)
+            owner = str(user.get('sub') or user.get('email') or '') if user is not None else ''
+            if owner:
+                owner_key = _VISUAL_CACHE_KEY + '_owner'
+                if st.session_state.get(owner_key) != owner:
+                    st.session_state[_VISUAL_CACHE_KEY] = {}
+                    st.session_state[owner_key] = owner
+                return st.session_state.setdefault(_VISUAL_CACHE_KEY, {})
+    except (ImportError, AttributeError, RuntimeError):
+        pass
+    # Поза Streamlit використовуйте явно переданий visual_cache.
+    return {}
+
+
+def _visual_key(item, subject, grade, model):
+    """Той самий вміст, контекст, модель та критерії — той самий результат."""
+    metadata = json.dumps(
+        ['v1', _VISUAL_INSTRUCTIONS, model, subject, grade,
+         item['location'], item.get('context', '')[:2600], item['mime_type'],
+         hashlib.sha256(item['data']).hexdigest()],
+        ensure_ascii=False, separators=(',', ':'), default=str
+    )
+    return hashlib.sha256(metadata.encode('utf-8')).hexdigest()
+
+
+def _validated_result(entry):
+    # Відсутні поля не підмінюємо порожніми списками або вигаданим статусом.
+    if not isinstance(entry, dict):
+        return None
+    status = entry.get('status')
+    summary = entry.get('summary')
+    findings = entry.get('findings')
+    if (not isinstance(status, str) or status not in _STATUSES
+            or not isinstance(summary, str) or not summary.strip()
+            or not isinstance(findings, list)):
+        return None
+    cleaned = []
+    for finding in findings:
+        if not isinstance(finding, dict):
+            return None
+        fields = ('object', 'issue', 'recommendation', 'status')
+        if any(not isinstance(finding.get(key), str) or not finding[key].strip()
+               for key in fields):
+            return None
+        if finding['status'] not in _FINDING_STATUSES:
+            return None
+        cleaned.append({key: finding[key] for key in fields})
+    if findings and status in ('Не виявлено', 'Немає візуальних об’єктів'):
+        return None
+    if status == 'Виявлено' and not findings:
+        return None
+    return {'status': status, 'summary': summary, 'findings': cleaned}
+
+
+def _request_visual_json(items, subject, grade, api_key, model, notify):
     instructions = (
-        'Ти виконуєш попередню візуальну експертизу навчальних матеріалів. '
-        'У запиті ДВА зображення з окремими ідентифікаторами. '
-        'Для КОЖНОГО зображення окремо оціни наявні карти, схеми, діаграми, '
-        'фотографії, підписи, осі, одиниці вимірювання, читабельність, '
-        'внутрішні суперечності та відповідність навчальному контексту. '
-        'НЕ пропускай жодного зображення, не змішуй зауваження. '
-        'Не вигадуй джерел, фактів, зображень або нормативних посилань. '
-        'Не здійснюй повну мовну перевірку тексту сторінки. '
-        'Недостовірні зовнішні факти позначай «Потребує перевірки». '
-        'Коли змістових графічних об’єктів немає, використовуй статус '
-        '«Немає візуальних об’єктів». '
-        'Відповідь ЛИШЕ валідним JSON-об’єктом: '
-        '{"results":[{"id":"ідентифікатор",'
-        '"status":"Виявлено|Не виявлено|Потребує перевірки|Немає візуальних об’єктів",'
-        '"summary":"короткий висновок",'
-        '"findings":[{"object":"об’єкт", "issue":"проблема",'
-        '"recommendation":"виправлення",'
-        '"status":"Виявлено|Потребує перевірки"}]}]}. '
-        'У results має бути рівно два записи з ідентифікаторами із запиту. '
-        'Якщо проблем немає, findings=[]. '
-        f'Предмет: {subject or "не зазначено"}. Клас: {grade}.'
+        _VISUAL_INSTRUCTIONS
+        + f' Предмет: {subject or "не зазначено"}. Клас: {grade}.'
     )
     parts = [{'text': instructions}]
     for index, item in enumerate(items, 1):
         parts.append({'text': (
             f'ЗОБРАЖЕННЯ {index}; id={item["id"]}; місце={item["location"]}. '
-            f'Контекст: {item.get("context", "")[:1400]}'
+            f'Витягнутий текст (може бути неповним): {item.get("context", "")[:2600]}'
         )})
         parts.append({'inline_data': {
             'mime_type': item['mime_type'],
             'data': base64.b64encode(item['data']).decode('ascii')
         }})
     payload = {
-        'contents': [{'role':'user', 'parts':parts}],
-        'generationConfig': {'temperature':0.1, 'maxOutputTokens':3600,
-                             'responseMimeType':'application/json'},
+        'contents': [{'role': 'user', 'parts': parts}],
+        'generationConfig': {
+            'temperature': 0.1, 'maxOutputTokens': 1800 * len(items),
+            'responseMimeType': 'application/json'
+        },
     }
     request = Request(
         f'{API_URL}/{model}:generateContent',
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-        headers={'x-goog-api-key': api_key, 'Content-Type':'application/json'},
+        headers={'x-goog-api-key': api_key, 'Content-Type': 'application/json'},
         method='POST'
     )
-    delays = (1.5, 4.0)
-    for attempt in range(len(delays)+1):
+    if notify:
+        notify('request', 1, 1, None)
+    # Один виклик. Без повторів 429, 5xx чи тайм-ауту: сервер міг уже витратити
+    # токени, навіть якщо клієнт не отримав відповідь.
+    try:
+        wait_for_request_slot()
+        with urlopen(request, timeout=120) as response:
+            response_data = json.load(response)
+    except HTTPError as exc:
         if notify:
-            notify('request', attempt+1, len(delays)+1, None)
-        
-        try:
-            wait_for_request_slot()
-            with urlopen(request, timeout=120) as response:
-                response_data = json.load(response)
+            notify('failed', 1, 1, f'HTTP {exc.code}')
+        if exc.code == 429:
+            raise RuntimeError('Вичерпано квоту Gemini API (HTTP 429).') from None
+        if exc.code in (401, 403):
+            raise RuntimeError('Немає доступу до Gemini API (HTTP 401/403).') from None
+        if exc.code == 404:
+            raise RuntimeError(f'Модель {model} не знайдено (HTTP 404).') from None
+        raise RuntimeError(f'Помилка Gemini API: HTTP {exc.code}.') from None
+    except (URLError, TimeoutError):
+        if notify:
+            notify('failed', 1, 1, 'Помилка з’єднання або тайм-аут')
+        raise RuntimeError('Проблема з підключенням до Gemini API.') from None
+    except (ValueError, UnicodeError):
+        if notify:
+            notify('failed', 1, 1, 'Некоректна відповідь API')
+        raise RuntimeError('Gemini повернув некоректну відповідь API.') from None
 
-            if notify:
-                notify('success', attempt+1, len(delays)+1, None)
-            break
-        except HTTPError as exc:
-            if exc.code in (500,502,503,504) and attempt < len(delays):
-                if notify:
-                    notify('retry', attempt+1, len(delays)+1, f'HTTP {exc.code}')
-                time.sleep(delays[attempt])
-                continue
-            if exc.code == 429:
-                raise RuntimeError('Вичерпано квоту Gemini API (HTTP 429).') from None
-            if exc.code in (401,403):
-                raise RuntimeError('Немає доступу до Gemini API (HTTP 401/403).') from None
-            if exc.code == 404:
-                raise RuntimeError(f'Модель {model} не знайдено (HTTP 404).') from None
-            raise RuntimeError(f'Помилка Gemini API: HTTP {exc.code}.') from None
-        except (URLError, TimeoutError):
-            if attempt < len(delays):
-                if notify:
-                    notify('retry', attempt+1, len(delays)+1, 'Помилка з’єднання або тайм-аут')
-                time.sleep(delays[attempt])
-                continue
-            raise RuntimeError('Проблема з підключенням до Gemini API.') from None
-
+    if not isinstance(response_data, dict):
+        raise RuntimeError('Gemini повернув некоректну структуру відповіді.')
     candidates = response_data.get('candidates') or []
-    raw_parts = ((candidates[0].get('content') or {}).get('parts') or []) if candidates else []
-    raw = '\n'.join(p.get('text','') for p in raw_parts if isinstance(p,dict)).strip()
-    if not raw:
+    if not candidates or not isinstance(candidates[0], dict):
         raise RuntimeError('Gemini не повернув відповіді для візуального пакета.')
-    raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.I).strip()
+    candidate = candidates[0]
+    finish_reason = candidate.get('finishReason')
+    if finish_reason not in (None, 'STOP'):
+        # Не зберігаємо обірваний або заблокований висновок.
+        raise RuntimeError(f'Gemini не завершив візуальний аналіз ({finish_reason}).')
+    raw_parts = (candidate.get('content') or {}).get('parts') or []
+    raw = '\n'.join(
+        part['text'] for part in raw_parts
+        if isinstance(part, dict) and not part.get('thought', False)
+        and isinstance(part.get('text'), str)
+    ).strip()
+    if not raw:
+        raise RuntimeError('Gemini не повернув текст візуальної експертизи.')
+    raw = re.sub(r'^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$', '', raw, flags=re.I).strip()
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        raise RuntimeError('Gemini повернув некоректний JSON візуального пакета.') from None
+        raise RuntimeError('Gemini повернув некоректний JSON; пакет не завершено.') from None
     entries = parsed.get('results') if isinstance(parsed, dict) else None
-    expected = {item['id'] for item in items}
-    if not isinstance(entries, list) or len(entries) != len(items) or (
-        any(not isinstance(x,dict) for x in entries)
-    ) or {x.get('id') for x in entries} != expected:
-        raise RuntimeError('Gemini не повернув окремий результат для кожного зображення.')
-    statuses = {'Виявлено','Не виявлено','Потребує перевірки','Немає візуальних об’єктів'}
-    output = {}
-    for entry in entries:
-        status = entry.get('status')
-        if status not in statuses:
-            status = 'Потребує перевірки'
-        findings = entry.get('findings') if isinstance(entry.get('findings'),list) else []
-        findings = [f for f in findings if isinstance(f,dict)][:20]
-        if findings and status in ('Не виявлено','Немає візуальних об’єктів'):
-            status = 'Потребує перевірки'
-        output[entry['id']] = {
-            'status':status, 'summary':str(entry.get('summary',''))[:1800],
-            'findings':findings,
-        }
-    return output
+    if not isinstance(entries, list):
+        raise RuntimeError('У відповіді Gemini відсутній список результатів.')
+    return entries
+
+
+def review_visual_batch(items, subject, grade, api_key, model=MODEL,
+                        notify=None, *, visual_cache=None):
+    """Аналізує 1–2 елементи; повертає {id: результат}.
+
+    Готові елементи не надсилаються повторно. Якщо пакет неповний, коректні
+    окремі результати лишаються в кеші, а виклик сигналізує про незавершеність.
+    Для продовження поза сесією app.py має зберігати visual_cache у checkpoint.
+    """
+    if not items:
+        return {}
+    if len(items) > 2:
+        raise ValueError('Один візуальний пакет — максимум два зображення.')
+    ids = [item['id'] for item in items]
+    if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError('У візуальному пакеті потрібні унікальні ідентифікатори.')
+    for item in items:
+        if not isinstance(item['data'], bytes) or not item['data']:
+            raise ValueError('Відсутні байти зображення; запит не виконано.')
+        if len(item['data']) > MAX_INLINE_BYTES:
+            raise ValueError('Зображення перевищує допустимий розмір запиту.')
+
+    cache = visual_cache if visual_cache is not None else _session_visual_cache()
+    keys = {item['id']: _visual_key(item, subject, grade, model) for item in items}
+    pending = []
+    sent_keys = set()
+    for item in items:
+        key = keys[item['id']]
+        if key in cache and _validated_result(cache[key]) is not None:
+            continue
+        if key not in sent_keys:
+            sent_keys.add(key)
+            pending.append(item)
+
+    if pending:
+        if not api_key:
+            raise ValueError('Не знайдено GEMINI_API_KEY у Streamlit Secrets.')
+        entries = _request_visual_json(pending, subject, grade, api_key, model, notify)
+        expected = {item['id'] for item in pending}
+        by_id = {item_id: [] for item_id in expected}
+        for entry in entries:
+            if isinstance(entry, dict):
+                item_id = entry.get('id')
+                if isinstance(item_id, str) and item_id in expected:
+                    by_id[item_id].append(entry)
+        for item_id, matches in by_id.items():
+            if len(matches) != 1:
+                continue
+            result = _validated_result(matches[0])
+            if result is not None:
+                cache[keys[item_id]] = result
+        missing = [i for i in ids if _validated_result(cache.get(keys[i])) is None]
+        if missing:
+            if notify:
+                notify('failed', 1, 1, 'Неповний або некоректний висновок')
+            raise RuntimeError(
+                f'Не завершено візуальний аналіз {len(missing)} з {len(ids)} '
+                'елементів пакета. Готові результати збережено; '
+                'для продовження потрібні лише неперевірені елементи.'
+            )
+        if notify:
+            notify('success', 1, 1, None)
+
+    return {i: deepcopy(cache[keys[i]]) for i in ids}
+
+
+def review_visual_item(item, subject, grade, api_key, model=MODEL,
+                       notify=None, *, visual_cache=None):
+    """Сумісність з app.py; використовує той самий кеш, що й пакетний аналіз."""
+    return review_visual_batch(
+        [item], subject, grade, api_key, model=model, notify=notify,
+        visual_cache=visual_cache
+    )[item['id']]
