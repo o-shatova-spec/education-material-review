@@ -818,11 +818,10 @@ def _render_tot_tables(tables, notes):
     st.caption('Так — підтверджено перевіркою; Ні — встановлено невідповідність; '
                'Не підтверджено — доказів недостатньо; Частково — підтверджено частину вимоги. '
                'Змістові висновки ШІ ґрунтуються на перевірених цитатах та елементах слайдів.')
-    for name, rows in tables.items():
-        st.subheader(name)
+    for tab, rows in zip(st.tabs(list(tables)), tables.values()):
         if rows:
             df = pd.DataFrame(rows)
-            st.dataframe(df.style.map(_fmt_color), hide_index=True,
+            tab.dataframe(df.style.map(_fmt_color), hide_index=True,
                          use_container_width=True, height=min(510, 90 + 37 * len(df)))
     st.download_button('Завантажити три таблиці Excel',
                        data=_xlsx_bytes(tables, notes),
@@ -833,7 +832,7 @@ def _render_tot_tables(tables, notes):
         for note in dict.fromkeys(notes):
             st.write(note)
 
-def render_tot_tz_review(subject, grade, mode, uploads, show_step):
+def render_tot_tz_review(subject, grade, mode, uploads, show_step, start):
     files, issues = _files(mode, uploads)
     recognized, problems = [], list(issues)
     for filename, raw in files:
@@ -918,7 +917,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step):
             tables[table].sort(key=lambda x: int(x['Урок']))
         return tables, list(problems) + state.get('notes', [])
 
-    if st.button('Розпочати або продовжити перевірку', type='primary', key='tot_run_bulk'):
+    if start:
         show_step(3)
         try:
             # Preflight: do not spend Gemini tokens when persistent saving is unavailable.
@@ -1064,7 +1063,8 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step):
     if any(tables.values()):
         show_step(4)
         _render_tot_tables(tables, notes)
-    st.download_button('Резервна копія прогресу (JSON)',
+    with st.expander('Збереження прогресу'):
+        st.download_button('Резервна копія прогресу (JSON)',
                        data=_checkpoint_download(state),
                        file_name='tot_checkpoint_backup.json', mime='application/json',
                        key='tot_checkpoint_backup')
