@@ -7,7 +7,8 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-from gemini_limits import wait_for_request_slot
+from gemini_limits import (wait_for_request_slot, pause_after_quota_error,
+                           record_response_usage)
 
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -651,11 +652,13 @@ def review_chunk(
                 timeout=120,
             ) as response:
                 result = json.load(response)
+            record_response_usage(result)
 
         
         except HTTPError as exc:
             if exc.code == 429:
-                retry_after = exc.headers.get("Retry-After")
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                pause_after_quota_error(retry_after)
 
                 try:
                     error_data = json.loads(
