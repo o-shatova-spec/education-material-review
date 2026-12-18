@@ -30,14 +30,30 @@ def count_extent(filename, content):
     """Єдиний підрахунок PDF, PPTX і DOCX без Gemini."""
     return count_document_extent(filename, content, tz_count_extent)
 
-st.set_page_config(page_title='Аналіз навчальних посібників', page_icon='📚', layout='wide')
+st.set_page_config(page_title='Перевірка навчальних матеріалів', page_icon='📚', layout='wide')
+st.markdown('''<style>
+.stApp{background:#f9fbfd;color:#101b34}
+[data-testid="stSidebar"]{background:linear-gradient(160deg,#f4f8ff 87%,#dbeafc 87% 93%,#fff4cc 93%)}
+.block-container{padding-top:3.7rem;max-width:1480px}
+[data-testid="stVerticalBlockBorderWrapper"],[data-testid="stVerticalBlock"][style*="border:"]{background:white;border-radius:15px}
+h1{font-size:clamp(24px,2.3vw,36px)!important;letter-spacing:-.7px}
+h3{font-size:20px!important}
+.steps{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin:15px 0;color:#48576b}
+.steps span{padding:6px 10px;font-size:15px;font-weight:600}
+.steps b{display:inline-block;border:1px solid #ced7df;border-radius:50%;width:28px;text-align:center;line-height:26px;margin-right:5px}
+.active,[data-baseweb="radio"]:has(input:checked){background:#dcf6e4;color:#075730;border-radius:8px}
+.steps .active b,button[kind="primary"]{background:#10834b!important;color:white!important;border-color:#10834b!important}
+[data-baseweb="radio"]{padding:6px 10px}
+[data-testid="stFileUploaderDropzone"]{border:1px dashed #58a782;background:#f3fbf6}
+button[kind="tertiary"]{justify-content:flex-start;text-align:left}
+</style>''',unsafe_allow_html=True)
 
 # Авторизація користувача через Google
 if not st.user.is_logged_in:
-    st.title("Аналіз навчальних посібників")
+    st.title("Перевірка навчальних матеріалів")
     st.info(
         "Для роботи із застосунком та збереження "
-        "результатів експертизи увійдіть через Google."
+        "результатів перевірки увійдіть через Google."
     )
 
     if st.button(
@@ -51,13 +67,19 @@ if not st.user.is_logged_in:
 
 # Інформація про авторизованого користувача
 with st.sidebar:
-    st.success("Вхід через Google виконано")
-
-    user_name = st.user.get("name")
-    if user_name:
-        st.write(f"Користувач: {user_name}")
-
-    if st.button("Вийти з Google"):
+    st.markdown("### 📖 Перевірка навчальних матеріалів")
+    st.write(st.user.get("name") or st.user.get("email") or "Профіль")
+    st.caption("🟢 Вхід через Google виконано")
+    def reset_inputs():
+        for k in list(st.session_state):
+            if k.startswith("subject_") or k in {"lesson_title","selected_review_tool","ui_grade","ui_kind","ui_mode","tot_source"}:
+                del st.session_state[k]
+        st.session_state.ui_epoch = st.session_state.get("ui_epoch",0)+1
+    st.button("Нова перевірка", icon=":material/home:",on_click=reset_inputs)
+    epoch = str(st.session_state.get("ui_epoch",0))
+    with st.expander("Довідка"):
+        st.write("Виберіть клас, предмет і ТЗ. Для ТОТ вкажіть номер уроку на початку назви файлу або папки та назву компонента у файлі. Для продовження завантажте той самий пакет і виберіть ті самі клас та предмет.")
+    if st.button("Вийти"):
         st.logout()
 
 
@@ -82,7 +104,7 @@ with st.sidebar:
                 )
 
                 folder_metadata = {
-                    "name": "Експертиза навчальних матеріалів",
+                    "name": "Перевірка навчальних матеріалів",
                     "mimeType": "application/vnd.google-apps.folder",
                 }
 
@@ -431,7 +453,7 @@ def csv_bytes(findings):
 
 
 # ---------------- ПАКЕТНА КОМПЛЕКСНА ЕКСПЕРТИЗА ----------------
-# Мовна експертиза, передбачена agent.py, залишається без змін.
+# Мовна перевірка, передбачена agent.py, залишається без змін.
 MAX_DOCUMENTS = 8
 MAX_DOCUMENT_BYTES = 15 * 1024 * 1024
 MAX_VISUAL_PER_CLICK = 40
@@ -712,11 +734,11 @@ def build_tz_report(review):
 def render_report(review):
     grouped, language, unrecognized = group_ai_sections(review['results'])
     report = [
-        '# Результати попередньої експертизи',
+        '# Результати попередньої перевірки',
         f"**Файл:** {review['name']}",
         f"**Предмет:** {review['subject']}",
         f"**Клас:** {review['grade']}",
-        '**Обмеження:** Статуси текстової експертизи визначено за відповідями ШІ; '
+        '**Обмеження:** Статуси текстової перевірки визначено за відповідями ШІ; '
         'вони потребують перевірки фахівцем.',
     ]
     st.caption(f"Текстових частин: {len(review['results'])}/{len(review['chunks'])} · "
@@ -724,16 +746,16 @@ def render_report(review):
                f"{review.get('visual_total', '—')}")
     # Не маскуємо збій Gemini під 12 експертних статусів «Не перевірено».
     if not review['results'] and not review.get('visual_results'):
-        message = ('Експертизу цього документа НЕ проведено. '
+        message = ('Перевірку цього документа НЕ проведено. '
                    'Немає жодної успішної відповіді Gemini. '
                    'Причина зазначена вище; після усунення помилки натисніть загальну кнопку повторно.')
         st.error(message)
-        report.append('**Статус документа:** Помилка аналізу — експертизу не проведено.')
+        report.append('**Статус документа:** Помилка аналізу — перевірку не проведено.')
         for error in dict.fromkeys(review.get('errors', [])):
             report.append(f'- Технічна помилка: {error}')
         return '\n\n'.join(report)
     if not review.get('text_complete') or not review.get('visual_complete'):
-        st.warning('Експертиза не повністю завершена. Показано наявні результати; '
+        st.warning('Перевірка не повністю завершена. Показано наявні результати; '
                    'для продовження можна повторно натиснути загальну кнопку.')
 
     
@@ -769,6 +791,7 @@ def render_report(review):
 
         marker = STATUS_MARKER[status]
 
+        title = title.replace('експертиза', 'перевірка')
         report.append(f'## {title} — {status}')
         with st.expander(f'{marker} {title} — {status}'):
             if idx == 7:
@@ -814,7 +837,7 @@ def render_report(review):
                     f"- Зауважень не виявлено: "
                     f"{status_counts['Не виявлено']}",
                     "",
-                    "**Висновок:** Автоматизована експертиза "
+                    "**Висновок:** Автоматизована перевірка "
                     "не є остаточним експертним рішенням. "
                     "Результати потребують перевірки фахівцем."
                 ]
@@ -855,10 +878,10 @@ def render_report(review):
                     st.markdown(content)
                     report.append(f'**{location}**\n\n{content}')
 
-    report.append('## Мовна експертиза')
-    with st.expander('📝 Мовна експертиза — усі сторінки'):
+    report.append('## Мовна перевірка')
+    with st.expander('📝 Мовна перевірка — усі сторінки'):
         if not language:
-            st.info('Результатів мовної експертизи немає.')
+            st.info('Результатів мовної перевірки немає.')
         for location, content in language:
             st.caption(location)
             st.markdown(content)
@@ -878,70 +901,97 @@ def render_report(review):
 
 
 # Окрема навігація; попередній функціонал основного аналізатора не змінено.
-with st.sidebar:
-    st.divider()
-    selected_tool = st.radio(
-        'Інструменти перевірки',
-        ['Основний аналіз матеріалів', 'Перевірка ТЗ для ТОТ'],
-        key='selected_review_tool',
-    )
+st.title("Перевірка навчальних матеріалів")
+st.caption("Перевірка змісту, мови, методики, візуального оформлення та відповідності ТЗ")
+progress_slot = st.empty()
+def show_step(step):
+    labels = ["Налаштування","Завантаження","Перевірка","Результати"]
+    html = "".join(f'<span class="{"active" if i==step else ""}"><b>{i}</b> {s}</span>' for i,s in enumerate(labels,1))
+    progress_slot.markdown(f'<div class="steps">{html}</div>', unsafe_allow_html=True)
+show_step(1)
+main_panel, guide = st.columns([3,1], gap="medium")
+with main_panel:
+    with st.container(border=True):
+        st.subheader("1. Відомості про матеріали")
+        a,b,c = st.columns([1,2,1.55])
+        grade = a.selectbox("Клас", range(5,13), key="ui_grade", index=5, format_func=lambda n:f"{n} клас")
+        subjects = ["Українська мова","Українська література","Зарубіжна література","Англійська мова","Історія України","Інформатика","Технології","Географія","Мистецтво","Фізична культура"]
+        if grade < 7:
+            subjects += ["Математика","Пізнаємо природу","Здоров’я, безпека та добробут"]
+        elif grade < 10:
+            subjects += ["Алгебра","Геометрія","Біологія","Фізика","Хімія"]
+        else:
+            subjects += ["Алгебра і початки аналізу","Геометрія","Біологія і екологія","Фізика і астрономія","Хімія","Громадянська освіта","Біохімія"]
+        field = f"subject_{grade}"
+        subject = b.selectbox("Навчальний предмет / курс", sorted(subjects),index=None,placeholder="Оберіть або введіть назву",accept_new_options=True,key=field) or ""
+        kind = c.selectbox("Тип матеріалу",["Комплект матеріалів","Окремий урок","Навчальний посібник","Навчально-методичний посібник"],key="ui_kind")
+    with st.container(border=True):
+        st.subheader("2. Технічне завдання")
+        selected_tool = st.radio("Виберіть ТЗ",["Загальна перевірка","Перевірка ТЗ для ТОТ"],horizontal=True,label_visibility="collapsed",key="selected_review_tool")
+    upload_panel = st.container(border=True)
+with guide:
+    with st.container(border=True,height=485):
+        st.markdown("#### :green[:material/menu_book:] Предмети за класами")
+        st.caption(f"{grade} клас · швидкий вибір")
+        def pick_subject(key,value):
+            st.session_state[key] = value
+        for item in sorted(subjects):
+            st.button(item,key=f"pick{grade}_{item}",on_click=pick_subject,args=(field,item),type="primary" if item==subject else "tertiary",use_container_width=True)
+    st.caption("Якщо курсу немає у списку, введіть його назву в полі предмета й натисніть Enter.")
+with upload_panel:
+    st.subheader("3. Завантаження матеріалів")
+    st.caption("Для перевірки ШІ матеріали передаються до Gemini API. Завантажуйте лише дозволені файли без персональних і конфіденційних даних.")
+    if selected_tool == "Перевірка ТЗ для ТОТ":
+        st.caption("Пункт 3.2 · для всіх типів матеріалів файли групуються за уроками.")
+        tot_mode = st.radio("Джерело",["Файли","Папка","ZIP-архів"],horizontal=True,key="tot_source")
+        tot_uploads = st.file_uploader("Наприклад, «Урок 1 Конспект.docx» або папка «Урок 1»",type=["zip"] if tot_mode=="ZIP-архів" else ["docx","pdf","pptx"],accept_multiple_files="directory" if tot_mode=="Папка" else tot_mode=="Файли",key="tot_"+tot_mode+epoch)
+    else:
 
-if selected_tool == 'Перевірка ТЗ для ТОТ':
-    render_tot_tz_review()
+        # Ідентифікація уроку, до якого належать завантажені матеріали.
+        lesson_title = st.text_input(
+            'Назва або номер уроку',
+            placeholder='Наприклад: Урок 2. Чисельність населення України',
+            help='Усі файли поточного завантаження належать до цього уроку.',
+            key='lesson_title',
+        )
+
+        mode = st.radio(
+            'Спосіб завантаження',
+            ['Окремі файли', 'Папка', 'ZIP-архів'],
+            horizontal=True, key='ui_mode',
+        )
+
+        if mode == 'Папка':
+            uploads = st.file_uploader(
+                'Оберіть папку з PDF, DOCX і PPTX',
+                type=['pdf', 'docx', 'pptx'],
+                accept_multiple_files='directory',
+                key='folder_upload'+epoch,
+            )
+        elif mode == 'ZIP-архів':
+            uploads = st.file_uploader(
+                'Завантажте ZIP із PDF, DOCX і PPTX',
+                type=['zip'],
+                key='zip_upload'+epoch,
+            )
+        else:
+            uploads = st.file_uploader(
+                'Один або кілька PDF/DOCX/PPTX',
+                type=['pdf', 'docx', 'pptx'],
+                accept_multiple_files=True,
+                key='files_upload'+epoch,
+            )
+
+if selected_tool == "Перевірка ТЗ для ТОТ":
+    show_step(2 if subject else 1)
+    render_tot_tz_review(subject,grade,tot_mode,tot_uploads,show_step)
     st.stop()
-
-st.title('Аналіз навчальних посібників')
-st.caption('Один запуск — мовна, науково-педагогічна та візуальна експертиза PDF, DOCX і презентацій PPTX')
-st.warning('Завантажуйте лише матеріали, передавання яких до Gemini API дозволено. '
-           'Не завантажуйте конфіденційні документи або персональні дані.')
-st.markdown(f'Нормативне джерело: [Український правопис (2026)]({PRAVOPYS_URL})')
-
-st.header('1. Відомості про матеріали')
-subject = st.text_input('Навчальний предмет')
-grade = st.selectbox('Клас', list(range(5, 13)))
-kind = st.selectbox('Тип', [
-    'Навчальний посібник', 'Навчально-методичний посібник',
-    'Комплект матеріалів', 'Окремий урок',
-])
-
-
-st.header('2. Завантаження матеріалів')
-
-# Ідентифікація уроку, до якого належать завантажені матеріали.
-lesson_title = st.text_input(
-    'Назва або номер уроку',
-    placeholder='Наприклад: Урок 2. Чисельність населення України',
-    help='Усі файли поточного завантаження належать до цього уроку.',
-    key='lesson_title',
-)
-
-mode = st.radio(
-    'Спосіб завантаження',
-    ['Окремі файли', 'Папка', 'ZIP-архів'],
-    horizontal=True,
-)
-
-if mode == 'Папка':
-    uploads = st.file_uploader(
-        'Оберіть папку з PDF, DOCX і PPTX',
-        type=['pdf', 'docx', 'pptx'],
-        accept_multiple_files='directory',
-        key='folder_upload',
-    )
-elif mode == 'ZIP-архів':
-    uploads = st.file_uploader(
-        'Завантажте ZIP із PDF, DOCX і PPTX',
-        type=['zip'],
-        key='zip_upload',
-    )
-else:
-    uploads = st.file_uploader(
-        'Один або кілька PDF/DOCX/PPTX',
-        type=['pdf', 'docx', 'pptx'],
-        accept_multiple_files=True,
-        key='files_upload',
-    )
-
+show_step(2 if subject else 1)
+if not subject.strip():
+    st.info("Оберіть або введіть навчальний предмет.")
+    st.stop()
+with st.expander("Нормативне джерело"):
+    st.markdown(f'[Український правопис (2026)]({PRAVOPYS_URL})')
 try:
     documents, upload_notes = selected_documents(mode, uploads)
 except Exception as exc:
@@ -1447,14 +1497,14 @@ if 'batch_reviews' not in st.session_state:
 # Стан кожного документа не змішується з іншими; перезапуск відбувається лише за зміни файлу / параметрів.
 active_keys = [d['key'] + ':' + str(grade) + ':' + subject for d in documents]
 
-# Постійне збереження проміжних результатів експертизи.
+# Постійне збереження проміжних результатів перевірки.
 
 def checkpoint_credentials():
     access_token = st.user.tokens.get("access")
 
     if not access_token:
         raise RuntimeError(
-            "Немає Google access token для збереження експертизи."
+            "Немає Google access token для збереження перевірки."
         )
 
     return Credentials(token=access_token)
@@ -1631,7 +1681,7 @@ if st.button(
                 "Перевірка виконана локальними правилами "
                 "без звернення до Gemini API.",
                 "Не проведено повної наукової, педагогічної, "
-                "нормативної або візуальної ШІ-експертизи.",
+                "нормативної або візуальної ШІ-перевірки.",
                 "Відсутність зауважень не підтверджує "
                 "відповідність усім вимогам.",
             ])
@@ -1681,8 +1731,8 @@ for doc in documents:
         )
 
 
-st.header('5. Повна експертиза')
-if st.button('Розпочати / продовжити повну експертизу всіх документів',
+st.header('5. Повна перевірка')
+if st.button('Розпочати / продовжити повну перевірку всіх документів',
              type='primary', disabled=not documents):
     api_key = st.secrets.get('GEMINI_API_KEY')
     if not api_key:
@@ -1695,7 +1745,8 @@ if st.button('Розпочати / продовжити повну експер�
         overall = st.progress(0.0, text=f'Пакет: 0/{total_documents} документів завершено')
 
         # Журнал залишається на екрані після закінчення запуску.
-        with st.status('Експертиза запущена — підготовка документів', expanded=True) as run_status:
+        show_step(3)
+        with st.status('Перевірка запущена — підготовка документів', expanded=True) as run_status:
             st.caption('Поки Gemini не повернув відповідь, з’єднання неможливо вважати успішним. '
                        'Кожен HTTP-запит має тайм-аут; за тимчасової помилки будуть показані повторні спроби.')
             event_log = st.container(height=240)
@@ -1769,7 +1820,7 @@ if st.button('Розпочати / продовжити повну експер�
                    
                     review = st.session_state.batch_reviews.get(key)
 
-                    # Відновлення попередньої експертизи з Google Drive
+                    # Відновлення попередньої перевірки з Google Drive
                     if review is None:
                         try:
                             saved_review = load_review_progress(key)
@@ -1800,7 +1851,7 @@ if st.button('Розпочати / продовжити повну експер�
                             )
 
                     # Якщо попередніх результатів немає,
-                    # створюємо нову експертизу документа
+                    # створюємо нову перевірку документа
                     if review is None:
                         blocks, links = extract_document(doc['file'])
                         chunks = build_chunks(blocks)
@@ -2049,7 +2100,7 @@ if st.button('Розпочати / продовжити повну експер�
                         len(review['visual_results']) == len(visual_items)
                     )
 
-                    # Окремо фіксуємо обмеження повноти експертизи.
+                    # Окремо фіксуємо обмеження повноти перевірки.
                     review['visual_limitations'] = [
                         str(note) for note in notes
                         if any(
@@ -2071,13 +2122,13 @@ if st.button('Розпочати / продовжити повну експер�
 
                     elif not review['visual_complete']:
                         review['errors'].append(
-                            'Візуальна експертиза отриманих об’єктів '
+                            'Візуальна перевірка отриманих об’єктів '
                             'не завершена; можна продовжити.'
                         )
 
                     if review['visual_limitations']:
                         log_event(
-                            'Є обмеження повноти візуальної експертизи: '
+                            'Є обмеження повноти візуальної перевірки: '
                             + '; '.join(review['visual_limitations']),
                             'warning',
                         )
@@ -2106,13 +2157,13 @@ if st.button('Розпочати / продовжити повну експер�
                 for k in active_keys
             )
             if run_had_errors:
-                run_status.update(label='Експертиза призупинена: є помилки API або файлів',
+                run_status.update(label='Перевірка призупинена: є помилки API або файлів',
                                   state='error', expanded=True)
                 st.warning('Показано журнал помилок. Успішні частини збережено, '
                            'їх не потрібно перевіряти повторно.')
             elif all_complete:
                 overall.progress(1.0, text=f'Пакет завершено: {total_documents}/{total_documents}')
-                run_status.update(label='Комплексну експертизу пакета завершено',
+                run_status.update(label='Комплексну перевірку пакета завершено',
                                   state='complete', expanded=False)
             else:
                 run_status.update(label='Пакет опрацьовано частково', state='complete', expanded=True)
@@ -2203,6 +2254,7 @@ if documents:
                     st.warning(error)
             report = render_report(review)
             downloadable[doc['name']] = report
+            show_step(4)
             st.download_button(f'Завантажити звіт: {doc["name"]}',
                                data=report.encode('utf-8'),
                                file_name=doc['name'].rsplit('/', 1)[-1] + '.review.md',
@@ -2222,11 +2274,11 @@ if documents:
         lesson_name = lesson_title.strip() or 'Урок без зазначеної назви'
 
         expert_parts = [
-            '# Комплексна експертиза навчальних матеріалів',
+            '# Комплексна перевірка навчальних матеріалів',
             f'**Урок:** {lesson_name}',
             f'**Предмет:** {subject}',
             f'**Клас:** {grade}',
-            '**Статус:** Попередня експертиза ШІ',
+            '**Статус:** Попередня перевірка ШІ',
         ]
         expert_parts.extend(combined)
 
@@ -2278,7 +2330,7 @@ if documents:
         st.markdown('### Звіти за уроком')
 
         st.download_button(
-            'Звіт № 1 — комплексна експертиза уроку',
+            'Звіт № 1 — комплексна перевірка уроку',
             data='\n\n'.join(expert_parts).encode('utf-8'),
             file_name='lesson_expert_report.md',
             mime='text/markdown',
@@ -2361,11 +2413,11 @@ if documents:
                     }
 
                     expert_report = {
-                        "title": "Звіт № 1 — комплексна експертиза",
+                        "title": "Звіт № 1 — комплексна перевірка",
                         "metadata": metadata,
                         "sections": [
                             {
-                                "heading": "Результати експертизи",
+                                "heading": "Результати перевірки",
                                 "paragraphs": expert_parts,
                             }
                         ],
@@ -2417,6 +2469,6 @@ if documents:
 
 
 else:
-    st.caption('Завантажте матеріали, щоб запустити експертизу.')
+    st.caption('Завантажте матеріали, щоб запустити перевірку.')
 
     
