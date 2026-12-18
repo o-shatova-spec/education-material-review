@@ -24,6 +24,8 @@ from tz_checks import check_file_volume, check_presentation_pdf, count_extent as
 from docx_page_counter import count_document_extent
 from google_sheet_volume_writer import preview as preview_sheet_volume, write as write_sheet_volume, SHEET_ID
 from tot_tz_review import render_tot_tz_review
+from material_uploads import MAX_ARCHIVE_BYTES, MAX_DOCUMENT_BYTES, scan_documents
+from gemini_limits import GeminiQuotaPaused, get_request_status, resume_requests
 
 
 def count_extent(filename, content):
@@ -73,7 +75,7 @@ h3{font-size:clamp(17px,1.4vw,22px)!important;padding:0!important}
 [data-testid=stFileUploaderDropzone] button p:after{content:"Обрати";font-size:15px}
 [data-testid=stFileUploaderDropzone]{justify-content:center;min-height:96px}
 [data-testid=stFileUploaderDropzone]:after{content:"PDF · DOCX · PPTX";font-size:13px;color:#38644d}
-.st-key-zipzone [data-testid=stFileUploaderDropzone]:after{content:"ZIP · до 110 МБ"}
+.st-key-zipzone [data-testid=stFileUploaderDropzone]:after{content:"ZIP · до 500 МБ"}
 .st-key-listing [data-testid=stElementContainer]{min-height:0}
 .st-key-listing [data-testid=stElementContainer]{min-height:32px!important;flex-shrink:0!important}
 .st-key-source [role=radiogroup],.st-key-tz [role=radiogroup]{width:100%!important}
@@ -500,64 +502,15 @@ def csv_bytes(findings):
 
 # ---------------- ПАКЕТНА КОМПЛЕКСНА ЕКСПЕРТИЗА ----------------
 # Мовна перевірка, передбачена agent.py, залишається без змін.
-MAX_DOCUMENT_BYTES = 15 * 1024 * 1024
-MAX_ZIP_ENTRIES = 200
-
-
-def make_document(original_name, content):
-    """Уніфікуємо UploadedFile та вкладення ZIP без запису на диск."""
-    content = bytes(content)
-    if len(content) > MAX_DOCUMENT_BYTES:
-        raise ValueError(f"{original_name}: файл більший за 15 МБ.")
-    name_safe = str(original_name).replace('\\', '/').lstrip('/')
-    if not name_safe.lower().endswith(('.pdf', '.docx', '.pptx')):
-        return None
-    # macOS/архіватори додають не-документи з префіксом ._ і каталоги __MACOSX.
-    pieces = name_safe.split('/')
-    if any(part.startswith('._') or part in ('__MACOSX', '.DS_Store') for part in pieces):
-        return None
-    file_obj = BytesIO(content)
-    file_obj.name = name_safe
-    key = hashlib.sha256(content).hexdigest() + ':' + name_safe
-    return {'key': key, 'name': name_safe, 'file': file_obj, 'size': len(content)}
-
-
 def selected_documents(mode, source_files):
-    documents, warnings = [], []
-    if mode == 'ZIP-архів':
-        if source_files is None:
-            return [], []
-        try:
-            with ZipFile(BytesIO(source_files.getvalue())) as archive:
-                members = [x for x in archive.infolist() if not x.is_dir()]
-                if len(members) > MAX_ZIP_ENTRIES:
-                    raise ValueError('Архів містить забагато об’єктів (понад 200).')
-                if sum(m.file_size for m in members if m.filename.lower().endswith(('.pdf', '.docx', '.pptx'))) > 250 * 1024 * 1024:
-                    raise ValueError('Розпакований обсяг документів перевищує 250 МБ.')
-                for member in members:
-                    name = member.filename.replace('\\', '/')
-                    # Не розпаковуємо каталоги, службові файли, шляхи виходу за межі папки.
-                    if name.startswith('/') or '..' in name.split('/') or '__MACOSX/' in name or any(part.startswith('._') for part in name.split('/')):
-                        continue
-                    if not name.lower().endswith(('.pdf', '.docx', '.pptx')):
-                        continue
-                    if member.file_size > MAX_DOCUMENT_BYTES:
-                        warnings.append(f'{name}: понад 15 МБ — пропущено.')
-                        continue
-                    item = make_document(name, archive.read(member))
-                    if item is not None:
-                        documents.append(item)
-        except (BadZipFile, RuntimeError) as exc:
-            raise ValueError('ZIP-архів пошкоджений або недоступний для читання.') from exc
-    else:
-        for uploaded in (source_files or []):
-            try:
-                item = make_document(uploaded.name, uploaded.getvalue())
-                if item is not None:
-                    documents.append(item)
-            except ValueError as exc:
-                warnings.append(str(exc))
-    # Уникаємо повторної перевірки повністю однакових файлів у тому самому списку.
+    # Індекс архіву містить тільки метадані та посилання на джерело.
+    # Байти документа завантажуються в пам'ять лише під час його перевірки.
+    indexed, warnings = scan_documents(mode, source_files)
+    documents = [
+        {'key': item.sha256 + ':' + item.name, 'name': item.name,
+         'file': item, 'size': item.size}
+        for item in indexed
+    ]
     unique = {item['key']: item for item in documents}
     return list(unique.values()), warnings
 
@@ -680,33 +633,18 @@ STATUS_MARKER = {
 
 
 def review_text_with_retry(chunk, subject, grade, api_key, notify=None):
-    """Transient API 5xx: up to 3 attempts with increasing delays.
-
-    We do not retry quota errors (429), authentication errors or invalid documents.
-    Successful chunks stay in session state; do not pay for them again.
-    """
-    delays = (1.5, 4.0)
-    for attempt in range(len(delays) + 1):
+    """Сумісна назва; один виклик без автоматичних повторів API."""
+    if notify:
+        notify('request', 1, 1, None)
+    try:
+        answer = review_chunk(chunk, subject, grade, api_key)
+    except RuntimeError as exc:
         if notify:
-            notify('request', attempt + 1, len(delays) + 1, None)
-        try:
-            answer = review_chunk(chunk, subject, grade, api_key)
-            if notify:
-                notify('success', attempt + 1, len(delays) + 1, None)
-            return answer
-        except RuntimeError as exc:
-            message = str(exc)
-            is_transient = any(f'HTTP {code}' in message for code in (500, 502, 503, 504)) or (
-                "Не вдалося з'єднатися" in message or "з'єднатися з Gemini" in message
-            )
-            if not is_transient or attempt == len(delays):
-                if notify:
-                    notify('failed', attempt + 1, len(delays) + 1, message)
-                raise
-            if notify:
-                notify('retry', attempt + 1, len(delays) + 1, message)
-            time.sleep(delays[attempt])
-
+            notify('failed', 1, 1, str(exc))
+        raise
+    if notify:
+        notify('success', 1, 1, None)
+    return answer
 
 
 def build_tz_report(review):
@@ -968,7 +906,7 @@ def get_drive_item(link):
     name=meta["name"]
     if not name.lower().endswith((".pdf",".pptx",".docx",".zip")):
         raise ValueError("Підтримуються PDF, DOCX, PPTX або ZIP.")
-    limit=(110 if name.lower().endswith(".zip") else 15)*1024**2
+    limit=MAX_ARCHIVE_BYTES if name.lower().endswith(".zip") else MAX_DOCUMENT_BYTES
     if not 0<int(meta.get("size",0))<=limit:
         raise ValueError("Перевірте розмір файлу.")
     data=api.get_media(**params).execute()
@@ -1048,7 +986,7 @@ with upload:
         uploads=st.file_uploader("Перетягніть файли сюди або оберіть на комп’ютері",type=["zip"] if zipped else ["pdf","docx","pptx"],accept_multiple_files="directory" if mode=="Папка" else not zipped,key="local_"+mode+epoch)
     if uploads:
         ss.pop("drive_item",None)
-    st.caption(("ZIP до 110 МБ · " if zipped else "")+"До 15 МБ на документ. Для перевірки ШІ файли передаються Gemini. Завантажуйте лише дозволені матеріали без персональних даних.")
+    st.caption(("ZIP до 500 МБ · " if zipped else "")+"До 100 МБ на документ. Для перевірки ШІ файли передаються Gemini. Завантажуйте лише дозволені матеріали без персональних даних.")
     drive,action=st.columns(2)
     with drive.popover("Додати з Google Drive",icon=":material/add_to_drive:"):
         if uploads:
@@ -1084,6 +1022,13 @@ with upload:
 def show_review_progress(value, text="Триває перевірка"):
     value = max(0, min(100, int(value * 100)))
     progress_box.markdown(f'<div role="progressbar" aria-valuenow="{value}" aria-valuemin="0" aria-valuemax="100" style="position:relative;background:#dcefe2;border-radius:8px;overflow:hidden;height:44px"><div style="position:absolute;inset:0 auto 0 0;width:{value}%;background:#078638"></div><div style="position:relative;text-align:center;line-height:44px;font-weight:700;color:#102d20;text-shadow:0 0 3px white">{text} · {value}%</div></div>', unsafe_allow_html=True)
+if start and review_mode in ('general_full', 'content', 'tot_full'):
+    if get_request_status()['quota_paused']:
+        try:
+            resume_requests()
+        except GeminiQuotaPaused as exc:
+            st.warning(str(exc))
+            start = False
 if start:
     show_review_progress(0, "Підготовка")
     ss.review_ui=signature
@@ -1206,7 +1151,7 @@ with settings:
                 document['component'] = component_options[selected_type]
 
     st.caption(
-        'До 15 МБ на документ.'
+        'До 100 МБ на документ.'
     )
 
 
@@ -1405,7 +1350,7 @@ with settings:
         st.subheader('Масовий облік: усі уроки з ZIP — без Gemini')
         st.caption(
             'Створи ZIP із папками «Урок 1», «Урок 2» тощо. '
-            'Можна обробити до 120 PDF/DOCX/PPTX (до 15 МБ на файл). '
+            'ZIP до 500 МБ; PDF/DOCX/PPTX до 100 МБ на файл. '
             'Кожен урок займає один рядок тієї самої таблиці A:H.'
         )
         bulk_zip = st.file_uploader(
@@ -1433,64 +1378,35 @@ with settings:
 
         def _bulk_archive(upload):
             rows = []
-            issues = []
-            if upload.size > 110 * 1024 * 1024:
-                raise ValueError('ZIP перевищує ліміт 110 МБ для пакетного обліку.')
-            with ZipFile(BytesIO(upload.getvalue())) as archive:
-                members = [x for x in archive.infolist() if not x.is_dir()]
-                if len(members) > 400:
-                    raise ValueError('У ZIP понад 400 об’єктів; поділіть архів на частини.')
-                selected = []
-                for entry in members:
-                    name = entry.filename.replace('\\', '/')
-                    pieces = name.split('/')
-                    if any(p.startswith('._') or p in ('__MACOSX', '..', '.DS_Store') for p in pieces):
-                        continue
-                    if not name.lower().endswith(('.pdf', '.docx', '.pptx')):
-                        continue
-                    if entry.file_size > MAX_DOCUMENT_BYTES:
-                        issues.append(f'{name}: понад 15 МБ, файл пропущено')
-                        continue
-                    if entry.file_size == 0:
-                        issues.append(f'{name}: порожній файл')
-                        continue
-                    selected.append((entry, name))
-                if len(selected) > 120:
-                    raise ValueError('У ZIP понад 120 навчальних файлів; поділіть на пакети.')
-                if sum(entry.file_size for entry, _ in selected) > 250 * 1024 * 1024:
-                    raise ValueError('Розпакований обсяг більший за 250 МБ; поділіть ZIP на частини.')
-                for entry, name in selected:
-                    # Відмовляємося від ZIP-bomb з аномальним коефіцієнтом стиснення.
-                    if entry.file_size > 1000 * max(entry.compress_size, 1):
-                        issues.append(f'{name}: підозріле стиснення, файл пропущено')
-                        continue
-                    lesson = lesson_number_from_filename(name)
-                    component = _bulk_type(name)
-                    ext = '.' + name.rsplit('.', 1)[-1].lower()
-                    column = COUNT_COLUMN_MAP.get((component, ext))
-                    if lesson is None:
-                        issues.append(f'{name}: не знайдено номер уроку в папці чи назві')
-                    if column is None:
-                        issues.append(f'{name}: неможливо встановити вид матеріалу')
-                    try:
-                        extent = _bulk_count_cached(name, archive.read(entry))
-                        raw_count = extent.get('count')
-                        count = int(raw_count) if raw_count is not None else None
-                        if count is None:
-                            issues.append(f'{name}: кількість сторінок/слайдів не встановлено — {extent.get("method", "")}')
-                        rows.append({
-                            'Предмет': subject.strip(), 'Клас': grade, 'Урок': lesson,
-                            'Назва файлу': name,
-                            'Тип матеріалу': component or 'Не визначено',
-                            'Формат': ext[1:].upper(), 'Обсяг': count,
-                            'Одиниця': extent.get('unit', ''),
-                            'Метод': extent.get('method', ''),
-                            'Колонка Google Таблиці': column or 'Потрібно визначити тип',
-                        })
-                    except Exception as exc:
-                        issues.append(f'{name}: не вдалося підрахувати: {exc}')
+            selected, issues = scan_documents('ZIP-архів', upload)
+            for entry in selected:
+                name = entry.name
+                lesson = lesson_number_from_filename(name)
+                component = _bulk_type(name)
+                ext = '.' + name.rsplit('.', 1)[-1].lower()
+                column = COUNT_COLUMN_MAP.get((component, ext))
+                if lesson is None:
+                    issues.append(f'{name}: не знайдено номер уроку в папці чи назві')
+                if column is None:
+                    issues.append(f'{name}: неможливо встановити вид матеріалу')
+                try:
+                    extent = count_extent(name, entry.getvalue())
+                    raw_count = extent.get('count')
+                    count = int(raw_count) if raw_count is not None else None
+                    if count is None:
+                        issues.append(f'{name}: кількість сторінок/слайдів не встановлено — {extent.get("method", "")}')
+                    rows.append({
+                        'Предмет': subject.strip(), 'Клас': grade, 'Урок': lesson,
+                        'Назва файлу': name,
+                        'Тип матеріалу': component or 'Не визначено',
+                        'Формат': ext[1:].upper(), 'Обсяг': count,
+                        'Одиниця': extent.get('unit', ''),
+                        'Метод': extent.get('method', ''),
+                        'Колонка Google Таблиці': column or 'Потрібно визначити тип',
+                    })
+                except Exception as exc:
+                    issues.append(f'{name}: не вдалося підрахувати: {exc}')
             return rows, issues
-
 
         if bulk_zip is not None:
             try:
@@ -1524,9 +1440,10 @@ with settings:
                                        output.getvalue().encode('utf-8-sig'),
                                        file_name='oblik_usih_urokiv.csv', mime='text/csv',
                                        key='download_full_volume_csv')
-                    signature = hashlib.sha256(
-                        (bulk_zip.getvalue() + subject.encode('utf-8') + str(grade).encode('utf-8'))
-                    ).hexdigest()
+                    bulk_digest = hashlib.sha256(bulk_zip.getbuffer())
+                    bulk_digest.update(subject.encode('utf-8'))
+                    bulk_digest.update(str(grade).encode('utf-8'))
+                    signature = bulk_digest.hexdigest()
                     if st.button('Перевірити запис у таблицю для всіх уроків',
                                  key='preview_bulk_sheet'):
                         try:
@@ -2080,6 +1997,7 @@ if start:
                     else:
                         review.pop("tz_volume", None)
 
+                    file_bytes = None
                     total_text = len(review['chunks'])
                     total_saved = len(review['results'])
                     log_event(f'Текст: {total_saved}/{total_text} частин уже збережено.')
@@ -2308,11 +2226,12 @@ if start:
                     log_event(f'Помилка для {filename}: {type(exc).__name__}: {exc}', 'error')
                     if current_stage is not None:
                         current_stage.caption('Документ призупинено')
-                    if '429' in str(exc) or '503' in str(exc):
+                    if isinstance(exc, GeminiQuotaPaused) or any(f'HTTP {code}' in str(exc) for code in (429, 500, 502, 503, 504)) or "з'єднатися з Gemini" in str(exc):
                         log_event('Пакет призупинено через помилку Gemini; '
                                   'успішні частини збережено.', 'warning')
                         break
                 finally:
+                    file_bytes = None
                     elapsed_doc = int(time.monotonic() - document_started)
                     log_event(f'Час обробки документа: {elapsed_doc} с.')
 
