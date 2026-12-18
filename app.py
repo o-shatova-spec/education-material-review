@@ -130,6 +130,9 @@ with st.sidebar:
     catalog=st.popover("Довідник предметів",icon=":material/menu_book:",use_container_width=True)
     settings=st.popover("Налаштування",icon=":material/settings:",use_container_width=True)
 with settings:
+    st.caption("Діагностика системи")
+    diagnostic_slot = st.empty()
+    diagnostic_slot.text("\n".join(ss.get("diagnostic_events", [])[-100:]) or "Подій ще немає.")
     tools_visible=st.toggle("Додаткові інструменти обліку та базової перевірки")
     if st.button("Створити папку для звітів"):
         try:
@@ -938,6 +941,8 @@ def render_report(review):
                 st.markdown(content)
                 report.append(f'**{location}**\n\n{content}')
 
+    for error in dict.fromkeys(review.get('errors', [])):
+        report.append(f'**Обмеження перевірки:** {error}')
     report.append('*Результат є попереднім ШІ-аналізом, а не офіційним експертним висновком.*')
     return '\n\n'.join(report)
 
@@ -1819,25 +1824,16 @@ if start:
         total_documents = len(documents)
         overall = st.progress(0.0, text=f'Пакет: 0/{total_documents} документів завершено')
 
-        # Журнал залишається на екрані після закінчення запуску.
+        ss.diagnostic_events = []
+        # Технічний журнал у налаштуваннях.
         show_step(3)
         with st.status('Перевірка запущена — підготовка документів', expanded=False) as run_status:
-            st.caption('Поки Gemini не повернув відповідь, з’єднання неможливо вважати успішним. '
-                       'Кожен HTTP-запит має тайм-аут; за тимчасової помилки будуть показані повторні спроби.')
-            event_log = st.container(height=240)
             def log_event(label, level='info'):
                 elapsed = int(time.monotonic() - run_started)
                 timestamp = f'{elapsed // 60:02d}:{elapsed % 60:02d}'
-                with event_log:
-                    if level == 'error':
-                        st.error(f'[{timestamp}] {label}')
-                    elif level == 'warning':
-                        st.warning(f'[{timestamp}] {label}')
-                    elif level == 'success':
-                        st.success(f'[{timestamp}] {label}')
-                    else:
-                        st.write(f'[{timestamp}] {label}')
-            
+                ss.diagnostic_events.append(f'[{timestamp}] {level}: {label}')
+                diagnostic_slot.text("\n".join(ss.diagnostic_events[-100:]))
+
             # Повторно використовуємо результати для точно
             # однакових текстових частин без нового запиту до Gemini.
             def text_fingerprint(chunk):
@@ -1876,16 +1872,15 @@ if start:
                 document_started = time.monotonic()
                 doc_no = index + 1
                 filename = doc['name']
-                run_status.update(label=f'Документ {doc_no}/{total_documents}: {filename}', state='running')
+                run_status.update(label=f'Перевірка документа {doc_no}/{total_documents}', state='running')
                 log_event(f'Розпочато документ {doc_no}/{total_documents}: {filename}')
-                current_stage = st.empty()
-                document_progress = st.progress(0.0, text='Підготовка документа…')
+                current_stage = None
 
                 def update_document(fraction, label):
                     # Оціночна частка роботи одного документа, НЕ показник стану сервера Gemini.
                     fraction = min(max(float(fraction), 0.0), 1.0)
-                    document_progress.progress(fraction, text=label)
-                    current_stage.info(label)
+                    if current_stage is not None:
+                        current_stage.caption(label)
                     overall.progress((index + fraction) / total_documents,
                                      text=f'Пакет: документ {doc_no}/{total_documents} · {int(fraction * 100)}% етапів')
 
@@ -2057,7 +2052,7 @@ if start:
 
                         update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)),
                                         f'Текст перевірено: {len(review["results"])}/{total_text} частин')
-                    review['text_complete'] = len(review['results']) == total_text
+                    review['text_complete'] = bool(total_text) and len(review['results']) == total_text
                     if not review['chunks']:
                         review['errors'].append('Текст не витягнуто; можливо, це сканований PDF.')
                         log_event('Текст із документа не витягнуто; перевіряємо можливість візуального аналізу.', 'warning')
@@ -2208,7 +2203,7 @@ if start:
                             'warning',
                         )
 
-                    update_document(1.0, 'Формування підсумку для документа…')
+                    update_document(1.0 if review['text_complete'] and review['visual_complete'] and not review.get('visual_limitations') else 0.95, 'Підготовка результатів…')
                     log_event(f'Документ {doc_no}: текст {len(review["results"])}/{total_text}; '
                               f'зображення {len(review["visual_results"])}/{total_visual}.', 'success')
                 except Exception as exc:
@@ -2217,7 +2212,8 @@ if start:
                         review['errors'].append(f'{type(exc).__name__}: {exc}')
                     run_had_errors = True
                     log_event(f'Помилка для {filename}: {type(exc).__name__}: {exc}', 'error')
-                    current_stage.error(f'Документ призупинено: {exc}')
+                    if current_stage is not None:
+                        current_stage.caption('Документ призупинено')
                     if '429' in str(exc) or '503' in str(exc):
                         log_event('Пакет призупинено через помилку Gemini; '
                                   'успішні частини збережено.', 'warning')
@@ -2228,20 +2224,21 @@ if start:
 
             all_complete = all(
                 st.session_state.batch_reviews.get(k, {}).get('text_complete') and
-                st.session_state.batch_reviews.get(k, {}).get('visual_complete')
+                st.session_state.batch_reviews.get(k, {}).get('visual_complete') and
+                not st.session_state.batch_reviews.get(k, {}).get('visual_limitations')
                 for k in active_keys
             )
             if run_had_errors:
                 run_status.update(label='Перевірка призупинена: є помилки API або файлів',
-                                  state='error', expanded=True)
+                                  state='error', expanded=False)
                 st.warning('Показано журнал помилок. Успішні частини збережено, '
                            'їх не потрібно перевіряти повторно.')
-            elif all_complete:
+            elif all_complete and not upload_notes:
                 overall.progress(1.0, text=f'Пакет завершено: {total_documents}/{total_documents}')
                 run_status.update(label='Комплексну перевірку пакета завершено',
                                   state='complete', expanded=False)
             else:
-                run_status.update(label='Пакет опрацьовано частково', state='complete', expanded=True)
+                run_status.update(label='Пакет опрацьовано частково', state='error', expanded=False)
                 st.warning('Частина роботи залишилася незавершеною. '
                            'Результати збережено; можна продовжити наступним запуском.')
 
@@ -2327,11 +2324,10 @@ if documents:
                             st.write(paragraph)
 
             if review.get('errors'):
-                for error in dict.fromkeys(review['errors']):
-                    st.warning(error)
+                st.warning('Є обмеження перевірки. Деталі — у звіті та діагностиці.')
             report = render_report(review)
             downloadable[doc['name']] = report
-            show_step(4)
+            show_step(4 if not upload_notes and all(ss.batch_reviews.get(k, {}).get('text_complete') and ss.batch_reviews.get(k, {}).get('visual_complete') and not ss.batch_reviews.get(k, {}).get('visual_limitations') for k in active_keys) else 3)
             st.download_button(f'Завантажити звіт: {doc["name"]}',
                                data=report.encode('utf-8'),
                                file_name=doc['name'].rsplit('/', 1)[-1] + '.review.md',
