@@ -14,12 +14,13 @@ import tempfile
 import io
 import json
 import re
-import time
 from collections import defaultdict
 from pathlib import PurePosixPath
 from zipfile import BadZipFile, ZipFile
 
 import httpx
+from gemini_limits import (wait_for_request_slot, pause_after_quota_error,
+                           record_response_usage, GeminiQuotaPaused)
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
@@ -300,13 +301,18 @@ class GeminiTransientError(RuntimeError):
 
 
 def _parse_gemini_response(response):
+    if not isinstance(response, dict):
+        raise GeminiOutputError('Некоректна структура відповіді Gemini.')
     candidates = response.get('candidates') or []
     if not candidates:
         raise GeminiOutputError('Gemini не повернув кандидата відповіді.')
     candidate = candidates[0]
-    parts = candidate.get('content', {}).get('parts', [])
-    content = '\n'.join(str(p.get('text', '')) for p in parts
-                         if isinstance(p, dict) and p.get('text'))
+    if not isinstance(candidate, dict) or candidate.get('finishReason') not in (None, 'STOP'):
+        raise GeminiOutputError('Gemini не завершив відповідь; результат не збережено.')
+    parts = (candidate.get('content') or {}).get('parts') or []
+    content = '\n'.join(p['text'] for p in parts
+                         if isinstance(p, dict) and not p.get('thought', False)
+                         and isinstance(p.get('text'), str))
     if not content.strip():
         raise GeminiOutputError('Gemini повернув порожню відповідь.')
     clean = content.strip()
@@ -356,6 +362,15 @@ def _gemini_evaluate_chunk(text, component, api_key, model):
     except GeminiOutputError:
         # The model failed to format output; do not mislabel any criterion as a failure.
         raise
+    if (len(incoming) != len(names)
+            or any(not isinstance(item, dict)
+                   or not isinstance(item.get('criterion'), str)
+                   or not isinstance(item.get('present'), bool)
+                   or not isinstance(item.get('evidence'), list)
+                   or not all(isinstance(q, str) for q in item['evidence'])
+                   for item in incoming)
+            or {item['criterion'] for item in incoming} != set(names)):
+        raise GeminiOutputError('Неповна або некоректна перевірка критеріїв; фрагмент не завершено.')
     result = {name: 'Не підтверджено' for name in names}
     for item in incoming:
         if not isinstance(item, dict):
@@ -375,11 +390,28 @@ def _gemini_evaluate_chunk(text, component, api_key, model):
 
 
 
-def _gemini_evaluate(text, component, api_key, model):
+def _gemini_evaluate(text, component, api_key, model, *,
+                     chunk_cache=None, checkpoint=None):
+    # Зберігаємо кожен завершений фрагмент окремо; не чекаємо завершення
+    # всього великого документа, щоб зберегти витрачені токени.
+    cache = chunk_cache if chunk_cache is not None else {}
     result = {name: 'Не підтверджено' for name in CRITERIA[component]}
     for start in range(0, len(text), 65000):
         chunk = text[max(0, start - 1000):start + 65000]
-        for name, status in _gemini_evaluate_chunk(chunk, component, api_key, model).items():
+        material = json.dumps(
+            ['tot-text-v1', model, component,
+             [(name, DEFINITIONS[name]) for name in CRITERIA[component]], chunk],
+            ensure_ascii=False, separators=(',', ':')
+        )
+        cache_key = hashlib.sha256(material.encode('utf-8')).hexdigest()
+        cached = cache.get(cache_key)
+        if (not isinstance(cached, dict) or set(cached) != set(result)
+                or any(value not in ('Так', 'Не підтверджено') for value in cached.values())):
+            cached = _gemini_evaluate_chunk(chunk, component, api_key, model)
+            cache[cache_key] = cached
+            if checkpoint:
+                checkpoint()
+        for name, status in cached.items():
             if status == 'Так':
                 result[name] = status
     return result
@@ -450,7 +482,7 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
 
 
 def _gemini_json(parts, api_key, model, expected=None):
-    """Validate strict JSON; retry only an invalid model response, at most once."""
+    """Один запит Gemini з валідацією; без автоматичних повторів."""
     response_schema = None
     if expected == 'visual':
         response_schema = {
@@ -493,51 +525,34 @@ def _gemini_json(parts, api_key, model, expected=None):
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
     url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-    # Повторюємо лише тимчасові помилки 429/5xx або мережі. Відповіді 401/403
-    # (права доступу) і 400 (помилка запиту) не повторюємо.
-    # Обмеження: максимум три HTTP-спроби для одного незавершеного запиту.
-    retry_delays = (2.0, 6.0)
+    wait_for_request_slot()
     with httpx.Client(timeout=120.0) as client:
-        for attempt in range(3):
-            try:
-                response = client.post(url, params={'key': api_key}, json=body)
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
-                if attempt == 2:
-                    raise GeminiTransientError('Gemini: тимчасова помилка з’єднання після 3 спроб.') from exc
-                time.sleep(retry_delays[attempt])
-                continue
-            status = response.status_code
-            if status in (429, 500, 502, 503, 504):
-                if attempt == 2:
-                    raise GeminiTransientError(
-                        f'Gemini HTTP {status} після 3 спроб; компонент залишено для повторної перевірки.')
-                # Retry-After is optional and may be an HTTP date; only bounded numeric seconds are used.
-                retry_after = response.headers.get('Retry-After', '')
-                try:
-                    delay = max(retry_delays[attempt], min(float(retry_after), 15.0))
-                except (ValueError, TypeError):
-                    delay = retry_delays[attempt]
-                time.sleep(delay)
-                continue
-            if status >= 400:
-                raise RuntimeError(f'Gemini HTTP {status}; перевірка не виконана.')
-            try:
-                obj = _parse_gemini_response(response.json())
-                if expected == 'visual' and (not isinstance(obj.get('links'), list)
-                        or not isinstance(obj.get('supports_lesson'), bool)):
-                    raise GeminiOutputError('Невірна структура links/supports_lesson.')
-                if expected == 'points' and not isinstance(obj.get('points'), list):
-                    raise GeminiOutputError('Невірна структура points.')
-                if expected == 'text' and not isinstance(obj.get('items'), list):
-                    raise GeminiOutputError('Невірна структура items.')
-                return obj
-            except (GeminiOutputError, ValueError):
-                if attempt == 2:
-                    raise GeminiOutputError('Gemini після повторних спроб не повернув коректний JSON.')
-                # Некоректний JSON: не змінюємо критерії і не позначаємо
-                # документ як такий, що не відповідає ТЗ.
-                continue
-    raise GeminiOutputError('Не вдалося отримати структурований результат.')
+        try:
+            response = client.post(url, params={'key': api_key}, json=body)
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise GeminiTransientError('Gemini: помилка з’єднання; автоматичний повтор вимкнено.') from exc
+    status = response.status_code
+    if status == 429:
+        pause_after_quota_error(response.headers.get('Retry-After'))
+        raise GeminiQuotaPaused('Gemini HTTP 429: квоту вичерпано; нові запити призупинено.')
+    if status in (500, 502, 503, 504):
+        raise GeminiTransientError(f'Gemini HTTP {status}; автоматичний повтор вимкнено.')
+    if status >= 400:
+        raise RuntimeError(f'Gemini HTTP {status}; перевірка не виконана.')
+    try:
+        data = response.json()
+        record_response_usage(data)
+        obj = _parse_gemini_response(data)
+        if expected == 'visual' and (not isinstance(obj.get('links'), list)
+                or not isinstance(obj.get('supports_lesson'), bool)):
+            raise GeminiOutputError('Невірна структура links/supports_lesson.')
+        if expected == 'points' and not isinstance(obj.get('points'), list):
+            raise GeminiOutputError('Невірна структура points.')
+        if expected == 'text' and not isinstance(obj.get('items'), list):
+            raise GeminiOutputError('Невірна структура items.')
+        return obj
+    except ValueError as exc:
+        raise GeminiOutputError('Gemini повернув некоректний JSON; повтор вимкнено.') from exc
 
 
 def _teacher_key_points(text, api_key, model):
@@ -1005,7 +1020,11 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                         if ai_cache_key in state['ai_cache']:
                             content = state['ai_cache'][ai_cache_key]
                         elif ai_key and parsed['text'].strip() and component != 'presentation':
-                            content = _cached_ai(parsed['text'], component, ai_key, ai_model)
+                            content = _gemini_evaluate(
+                                parsed['text'], component, ai_key, ai_model,
+                                chunk_cache=state.setdefault('ai_chunks', {}),
+                                checkpoint=persist,
+                            )
                             state['ai_cache'][ai_cache_key] = content
                             persist()  # Save the completed Gemini call immediately.
                         _apply_result(row, component, parsed, content)
@@ -1052,9 +1071,9 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                         state['files'][fkey] = {'table': title, 'row': row,
                                                 'file_hash': hashlib.sha256(raw).hexdigest()}
                         persist()
-                    except (GeminiTransientError, GeminiOutputError, SlideRenderingError) as exc:
-                        # Збережені відповіді не повторюємо. Цей компонент лишається
-                        # незавершеним; наступні компоненти та уроки перевіряємо далі.
+                    except (GeminiQuotaPaused, GeminiTransientError, GeminiOutputError, SlideRenderingError) as exc:
+                        # API-збій зупиняє пакет, не витрачаючи токени на наступні компоненти.
+                        # Помилка локальної візуалізації не блокує інші компоненти.
                         note = f'Урок {lesson}, {title}: {exc}'
                         diagnostics.append(note)
                         notes = state.setdefault('notes', [])
@@ -1067,6 +1086,9 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                         except Exception as save_exc:
                             halted = True
                             diagnostics.append('Не вдалося зберегти контрольну точку: ' + str(save_exc))
+                            break
+                        if not isinstance(exc, SlideRenderingError):
+                            halted = True
                             break
                         continue
                     except Exception as exc:
