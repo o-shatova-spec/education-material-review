@@ -31,14 +31,12 @@ from docx import Document
 
 # Використовуємо спільний засіб виявлення візуальних об’єктів із основного аналізатора.
 from visual_review import collect_visual_items
+from material_uploads import scan_documents
 from pptx import Presentation
 
 from docx_page_counter import count_document_extent
 from tz_checks import count_extent as fallback_count_extent
 
-MAX_FILES = 120
-MAX_FILE_BYTES = 15 * 1024 * 1024
-MAX_ARCHIVE_BYTES = 110 * 1024 * 1024
 MIN_SLIDES = 10
 MIN_WORKSHEET_PAGES = 1
 CHECKPOINT_VERSION = 4
@@ -104,48 +102,13 @@ def _lesson(path: str):
 
 
 def _files(source: str, uploads):
-    entries, problems = [], []
-    if source == 'ZIP-архів':
-        if not uploads:
-            return [], []
-        content = uploads.getvalue()
-        if len(content) > MAX_ARCHIVE_BYTES:
-            return [], ['ZIP перевищує 110 МБ. Розділіть архів на частини.']
-        try:
-            with ZipFile(io.BytesIO(content)) as archive:
-                members = [i for i in archive.infolist() if not i.is_dir()]
-                if len(members) > 500:
-                    return [], ['У ZIP понад 500 об’єктів. Розділіть архів.']
-                for item in members:
-                    name = item.filename.replace('\\', '/')
-                    parts = name.split('/')
-                    if (name.startswith('/') or '..' in parts or
-                            any(x.startswith('._') or x == '__MACOSX' for x in parts)):
-                        continue
-                    if not name.lower().endswith(('.docx', '.pptx', '.pdf')):
-                        continue
-                    if item.file_size > MAX_FILE_BYTES or item.file_size <= 0:
-                        problems.append(f'{name}: розмір файлу некоректний або понад 15 МБ')
-                        continue
-                    if item.file_size > 1000 * max(item.compress_size, 1):
-                        problems.append(f'{name}: аномальний коефіцієнт стиснення — пропущено')
-                        continue
-                    if len(entries) >= MAX_FILES:
-                        problems.append('Ліміт: до 120 документів за пакет.')
-                        break
-                    entries.append((name, archive.read(item)))
-        except (BadZipFile, RuntimeError, ValueError) as exc:
-            problems.append(f'Не вдалося прочитати ZIP: {exc}')
-    else:
-        for f in (uploads or []):
-            if len(entries) >= MAX_FILES:
-                problems.append('Ліміт: до 120 документів за пакет.')
-                break
-            if f.size > MAX_FILE_BYTES:
-                problems.append(f'{f.name}: понад 15 МБ')
-                continue
-            entries.append((f.name, f.getvalue()))
-    return entries, problems
+    indexed, problems = scan_documents(source, uploads)
+    return [(item.name, item) for item in indexed], problems
+
+
+def _source_digest(source):
+    # Ідентичний до попередньої версії SHA-256 реальних байтів.
+    return source.sha256 if hasattr(source, 'sha256') else hashlib.sha256(source).hexdigest()
 
 
 def _ratio_ok(width, height):
@@ -461,18 +424,19 @@ def _slide_pdf(raw, name):
 
 
 def _matching_pdf_presentation(options, original_name, pptx_slides):
-    """Повертає PDF-версію того ж уроку лише за однозначної структурної відповідності.
-
-    Мінімум: один PDF кандидат, та сама кількість сторінок і формат усіх сторінок 16:9.
-    Якщо є декілька PDF, вимагаємо збігу очищених базових назв.
-    """
-    pdf_options = [(name, data, raw) for name, data, raw in options
+    """Знайти однозначну відповідну PDF-версію, читаючи кандидатів по одному."""
+    pdf_options = [(name, source) for name, source in options
                    if name.lower().endswith('.pdf')]
     if not pdf_options or not isinstance(pptx_slides, int):
         return None
-    valid = [(name, data, raw) for name, data, raw in pdf_options
-             if data.get('pages') == pptx_slides and
-             data.get('pdf_confidence') == 'Умовно']
+    valid = []
+    for name, source in pdf_options:
+        try:
+            n, _, confidence = _pdf_slide_count(source.getvalue())
+            if n == pptx_slides and confidence == 'Умовно':
+                valid.append((name, source))
+        except (RuntimeError, ValueError, OSError):
+            continue
     if len(valid) == 1 and len(pdf_options) == 1:
         return valid[0]
     stem = PurePosixPath(original_name).stem.lower().replace('_', ' ').replace('-', ' ').strip()
@@ -583,7 +547,6 @@ def _teacher_key_points(text, api_key, model):
 
 def _render_slide_batches(raw_pdf, batch_size=6):
     with pymupdf.open(stream=raw_pdf, filetype='pdf') as pdf:
-        batches = []
         for start in range(0, len(pdf), batch_size):
             batch = []
             for index in range(start, min(start + batch_size, len(pdf))):
@@ -591,8 +554,7 @@ def _render_slide_batches(raw_pdf, batch_size=6):
                 # всі допустимі способи візуалізації; картинки не обов'язкові.
                 pix = pdf[index].get_pixmap(matrix=pymupdf.Matrix(1.25, 1.25), alpha=False)
                 batch.append((index + 1, pix.tobytes('jpeg', jpg_quality=78)))
-            batches.append(batch)
-    return batches
+            yield batch
 
 
 def _verify_visuals(filename, raw, teacher_text, subject, grade, api_key, model,
@@ -802,7 +764,7 @@ def _checkpoint_identity(subject, grade, user_email, model, files):
     dig = hashlib.sha256()
     for name, raw, lesson, component in sorted(files, key=lambda x: x[0]):
         dig.update(name.encode('utf-8'))
-        dig.update(hashlib.sha256(raw).digest())
+        dig.update(bytes.fromhex(_source_digest(raw)))
         dig.update(str(lesson).encode())
         dig.update(component.encode())
     material = json.dumps([CHECKPOINT_VERSION, user_email, subject.strip(), grade,
@@ -973,15 +935,32 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                 progress_callback(value, text)
             else:
                 extraction.progress(value, text=text)
-        for i, (fname, raw, lesson, component) in enumerate(recognized, 1):
-            try:
-                parsed = _cached_extract(fname, raw, component)
-                grouped[lesson][component].append((fname, parsed, raw))
-            except Exception as exc:
-                state.setdefault('notes', []).append(
-                    f'{fname}: помилка читання: {type(exc).__name__}: {exc}')
+        # Групуємо лише індексовані джерела, а не байти чи всі витягнуті тексти.
+        for i, (fname, source, lesson, component) in enumerate(recognized, 1):
+            grouped[lesson][component].append((fname, source))
             progress(0.15 * i / len(recognized),
-                                text=f'Підготовлено {i}/{len(recognized)} файлів (без Gemini)')
+                     text=f'Проіндексовано {i}/{len(recognized)} файлів (без Gemini)')
+
+        def choose_document(options, component):
+            # Як раніше, перевага Word/PPTX; пошкоджені кандидати не блокують
+            # наступний доступний варіант. Зберігається тільки поточний файл.
+            favorite = '.pptx' if component == 'presentation' else '.docx'
+            ordered = sorted(options, key=lambda pair: not pair[0].lower().endswith(favorite))
+            for fname, source in ordered:
+                try:
+                    raw = source.getvalue()
+                    parsed = _extract(fname, raw, component)
+                    return fname, parsed, raw, source
+                except Exception as exc:
+                    note = f'{fname}: помилка читання: {type(exc).__name__}: {exc}'
+                    if note not in state.setdefault('notes', []):
+                        state['notes'].append(note)
+                    diagnostics.append(note)
+            return None
+
+        def teacher_text_for(options):
+            chosen = choose_document(options, 'teacher')
+            return chosen[1].get('text', '') if chosen is not None else ''
         remaining_lessons = [lesson for lesson in sorted(grouped)
                              if any(f'{lesson}|{comp}' not in state['files']
                                     for comp in grouped[lesson])]
@@ -995,6 +974,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
             progress(0.15, text='Перевірка критеріїв Gemini')
             halted = False
             for lesson_index, lesson in enumerate(current_lessons):
+                lesson_teacher_text = None
                 for component, title in [('teacher', 'Конспект'),
                                          ('worksheet', 'Робочий аркуш'),
                                          ('presentation', 'Презентація')]:
@@ -1004,10 +984,15 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                     fkey = f'{lesson}|{component}'
                     if fkey in state['files']:
                         continue
-                    favorite = '.pptx' if component == 'presentation' else '.docx'
-                    fname, parsed, raw = next(
-                        ((n, r, b) for n, r, b in options if n.lower().endswith(favorite)),
-                        options[0])
+                    raw = visual_raw = None
+                    chosen = choose_document(options, component)
+                    if chosen is None:
+                        persist()
+                        continue
+                    fname, parsed, raw, source = chosen
+                    del chosen
+                    if component == 'teacher':
+                        lesson_teacher_text = parsed.get('text', '')
                     row = _base_row(subject.strip(), grade, lesson)
                     row['Файл'] = PurePosixPath(fname).name
                     if component == 'teacher':
@@ -1031,16 +1016,12 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                         if not use_ai and component == 'presentation':
                             row['Візуалізація ключових моментів'] = 'Не оцінювалося'
                         if use_ai and component == 'presentation':
-                            teacher_options = grouped[lesson].get('teacher', [])
-                            teacher_text = ''
-                            if teacher_options:
-                                preferred = next(((n, r, b) for n, r, b in teacher_options
-                                                  if n.lower().endswith('.docx')),
-                                                 teacher_options[0])
-                                teacher_text = preferred[1].get('text', '')
+                            if lesson_teacher_text is None:
+                                lesson_teacher_text = teacher_text_for(grouped[lesson].get('teacher', []))
+                            teacher_text = lesson_teacher_text
                             if ai_key and teacher_text:
                                 visual_key = hashlib.sha256((ai_model + '\0' +
-                                    hashlib.sha256(raw).hexdigest() + '\0' +
+                                    _source_digest(source) + '\0' +
                                     hashlib.sha256(teacher_text.encode('utf-8')).hexdigest()
                                     ).encode('utf-8')).hexdigest()
                                 vstate = state.setdefault('visual', {}).setdefault(visual_key, {})
@@ -1052,7 +1033,8 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                                     pdf_pair = _matching_pdf_presentation(
                                         options, fname, parsed.get('slides'))
                                     if pdf_pair:
-                                        visual_name, _, visual_raw = pdf_pair
+                                        visual_name, pdf_source = pdf_pair
+                                        visual_raw = pdf_source.getvalue()
                                         state.setdefault('notes', []).append(
                                             f'Урок {lesson}: візуальну перевірку презентації '
                                             f'проведено за PDF «{PurePosixPath(visual_name).name}»; '
@@ -1069,7 +1051,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                                 state.setdefault('notes', []).extend(
                                     f'Урок {lesson} · {fname}: {n}' for n in evidence)
                         state['files'][fkey] = {'table': title, 'row': row,
-                                                'file_hash': hashlib.sha256(raw).hexdigest()}
+                                                'file_hash': _source_digest(source)}
                         persist()
                     except (GeminiQuotaPaused, GeminiTransientError, GeminiOutputError, SlideRenderingError) as exc:
                         # API-збій зупиняє пакет, не витрачаючи токени на наступні компоненти.
@@ -1097,6 +1079,8 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                                  f'{type(exc).__name__}: {exc}. '
                                  'Успішні частини залишилися в контрольній точці.')
                         break
+                    finally:
+                        raw = visual_raw = None
                 expected_now = {f'{ln}|{comp}' for _, _, ln, comp in recognized}
                 completed_now = len(expected_now & set(state['files']))
                 progress(min(0.99, 0.15 + 0.85 * completed_now / max(1, len(expected_now))),
@@ -1125,7 +1109,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
             lesson, component = _lesson(fname), _component(fname)
             fmt = PurePosixPath(fname).suffix[1:].upper()
             selected = state.get('files', {}).get(f'{lesson}|{component}', {})
-            is_selected = selected.get('file_hash') == hashlib.sha256(raw).hexdigest() and selected.get('row', {}).get('Файл') == PurePosixPath(fname).name
+            is_selected = selected.get('file_hash') == _source_digest(raw) and selected.get('row', {}).get('Файл') == PurePosixPath(fname).name
             row = selected.get('row', {}) if is_selected else {}
             inventory.append([lesson, fname, component or 'Не визначено', fmt, row.get('Обсяг', row.get('Слайди (мін. 10)')), 'слайди' if component == 'presentation' else 'сторінки', 'Основний опрацьований файл' if is_selected else 'Окремий результат не сформовано'])
         _render_tot_tables(tables, notes, inventory)
