@@ -5,10 +5,7 @@ import re
 import pymupdf
 from functools import lru_cache
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
-from gemini_limits import (wait_for_request_slot, pause_after_quota_error,
-                           record_response_usage)
+from model_router import generate_content
 
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -582,6 +579,7 @@ def review_chunk(
     *,
     model=MODEL,
     stage_cache=None,
+    stage_checkpoint=None,
 ):
     """Двоетапна попередня експертиза:
     1. Комплексний аналіз і пошук мовних помилок.
@@ -597,6 +595,7 @@ def review_chunk(
 
     instructions = load_instructions()
     cache = stage_cache if stage_cache is not None else _session_stage_cache()
+    used_models = []
     if not isinstance(chunk.get("text"), str) or not chunk["text"].strip():
         raise ValueError("Порожній текстовий фрагмент; запит до ШІ не виконано.")
 
@@ -605,8 +604,14 @@ def review_chunk(
 
         system_text = instructions if system_text is None else system_text
         key = _stage_key(model, system_text, task, json_output)
-        if key in cache:
-            return cache[key]
+        previous = cache.get(key)
+        if isinstance(previous, str) and previous.strip():
+            # Історичний кеш: залишаємо успішні результати, не робимо запит.
+            used_models.append("google/" + model)
+            return previous
+        if isinstance(previous, dict) and isinstance(previous.get("answer"), str) and previous["answer"].strip():
+            used_models.append(previous.get("model") or "невстановлена модель")
+            return previous["answer"]
 
         payload = {
             "systemInstruction": {
@@ -631,81 +636,9 @@ def review_chunk(
         if json_output:
             payload["generationConfig"]["responseMimeType"] = "application/json"
 
-        request = Request(
-            f"{API_URL}/{model}:generateContent",
-            data=json.dumps(
-                payload,
-                ensure_ascii=False,
-            ).encode("utf-8"),
-            headers={
-                "x-goog-api-key": api_key,
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-
-        wait_for_request_slot()
-
-        try:
-            with urlopen(
-                request,
-                timeout=120,
-            ) as response:
-                result = json.load(response)
-            record_response_usage(result)
-
-        
-        except HTTPError as exc:
-            if exc.code == 429:
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                pause_after_quota_error(retry_after)
-
-                try:
-                    error_data = json.loads(
-                        exc.read().decode("utf-8")
-                    )
-                    google_error = error_data.get("error", {})
-                    message = str(
-                        google_error.get(
-                            "message",
-                            "Перевищено обмеження Gemini API."
-                        )
-                    )
-                except (ValueError, UnicodeError):
-                    message = "Перевищено обмеження Gemini API."
-
-                details = message[:1200]
-
-                if retry_after:
-                    details += (
-                        f" Рекомендована затримка: "
-                        f"{retry_after}."
-                    )
-
-                raise RuntimeError(
-                    f"Gemini API HTTP 429: {details}"
-                ) from None
-
-            if exc.code in (401, 403):
-                raise RuntimeError(
-                    "Немає доступу до Gemini API "
-                    "(HTTP 401/403)."
-                ) from None
-
-            if exc.code == 404:
-                raise RuntimeError(
-                    f"Модель {model} недоступна "
-                    "(HTTP 404)."
-                ) from None
-
-            raise RuntimeError(
-                f"Gemini API повернув HTTP {exc.code}."
-            ) from None
-
-        except (URLError, TimeoutError):
-            raise RuntimeError(
-                "Не вдалося з'єднатися з Gemini API."
-            ) from None
+        # Резервування відбувається на рівні одного етапу, не цілого фрагмента.
+        result = generate_content(payload, api_key, preferred_model=model)
+        actual_model = result.get("_review_model") or ("google/" + model)
 
         candidates = result.get("candidates") or []
 
@@ -744,10 +677,13 @@ def review_chunk(
             )
 
         # Зберігаємо лише успішну, придатну до обробки відповідь.
-        # Жодних автоматичних повторів після 429/503/тайм-ауту.
+        # Після успішної валідації зберігаємо модель та відповідь.
         if json_output:
             _parse_first_answer(answer)
-        cache[key] = answer
+        cache[key] = {"answer": answer, "model": actual_model}
+        if stage_checkpoint is not None:
+            stage_checkpoint()
+        used_models.append(actual_model)
         return answer
 
     # ==========================================
@@ -902,7 +838,7 @@ def review_chunk(
                 "передати на нормативну перевірку, "
                 "немає."
             ),
-            "model": model,
+            "model": ", ".join(dict.fromkeys(used_models)),
         }
 
     # ==========================================
@@ -1029,7 +965,7 @@ def review_chunk(
 
     return {
         "answer": final_answer,
-        "model": model,
+        "model": ", ".join(dict.fromkeys(used_models)),
     }
 
 
