@@ -19,9 +19,8 @@ from collections import defaultdict
 from pathlib import PurePosixPath
 from zipfile import BadZipFile, ZipFile
 
-import httpx
-from gemini_limits import (wait_for_request_slot, pause_after_quota_error,
-                           record_response_usage, GeminiQuotaPaused)
+from gemini_limits import GeminiQuotaPaused
+from model_router import generate_content, AIRouterError
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
@@ -461,7 +460,7 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
 
 
 def _gemini_json(parts, api_key, model, expected=None):
-    """Валідація відповіді, обмежені повтори явно відхилених HTTP 5xx."""
+    """Валідація відповіді одного логічного запиту з резервними моделями."""
     response_schema = None
     if expected == 'visual':
         response_schema = {
@@ -503,31 +502,13 @@ def _gemini_json(parts, api_key, model, expected=None):
         config['responseSchema'] = response_schema
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
-    url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-    # Той самий HTTP-запит, лише якщо сервер явно повернув тимчасову помилку.
-    # Успішні відповіді та невизначені результати після тайм-ауту не повторюємо.
-    delays = (15, 30, 60)
-    for attempt in range(len(delays) + 1):
-        wait_for_request_slot()
-        with httpx.Client(timeout=120.0) as client:
-            try:
-                response = client.post(url, params={'key': api_key}, json=body)
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
-                raise GeminiTransientError('Gemini: помилка з’єднання; автоматичний повтор вимкнено.') from exc
-        status = response.status_code
-        if status not in (500, 502, 503, 504) or attempt == len(delays):
-            break
-        time.sleep(delays[attempt])
-    if status == 429:
-        pause_after_quota_error(response.headers.get('Retry-After'))
-        raise GeminiQuotaPaused('Gemini HTTP 429: квоту вичерпано; нові запити призупинено.')
-    if status in (500, 502, 503, 504):
-        raise GeminiTransientError(f'Gemini HTTP {status}; вичерпано спроби автоматичного відновлення.')
-    if status >= 400:
-        raise RuntimeError(f'Gemini HTTP {status}; перевірка не виконана.')
     try:
-        data = response.json()
-        record_response_usage(data)
+        data = generate_content(body, api_key, preferred_model=model)
+    except GeminiQuotaPaused:
+        raise
+    except AIRouterError as exc:
+        raise GeminiTransientError(str(exc)) from None
+    try:
         obj = _parse_gemini_response(data)
         if expected == 'visual' and (not isinstance(obj.get('links'), list)
                 or not isinstance(obj.get('supports_lesson'), bool)):
@@ -833,7 +814,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
     ai_key = st.secrets.get('GEMINI_API_KEY', '') if use_ai else ''
     ai_model = st.secrets.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
     if use_ai:
-        st.caption('Змістові критерії перевіряє Gemini лише за дослівними доказами з файлу. '
+        st.caption('Змістові критерії перевіряє ШІ лише за дослівними доказами з файлу. '
                    'Збіг без доказу не зараховується; модель не вирішує питання автоматичного допуску.')
     if not recognized or not subject.strip():
         return
