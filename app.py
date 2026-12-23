@@ -890,19 +890,49 @@ STATUS_MARKER = {
 }
 
 
+# Повторюємо лише явно відхилені тимчасовою серверною помилкою запити.
+# Тайм-аут може означати, що сервер уже обробив запит; його не повторюємо
+# автоматично. HTTP 429 також не повторюємо без відновлення квоти.
+GEMINI_RETRY_DELAYS = (15, 30, 60)
+
+
+def _retry_transient_gemini(call, notify=None, *, sleep=time.sleep):
+    maximum = len(GEMINI_RETRY_DELAYS) + 1
+    for attempt in range(1, maximum + 1):
+        def report(event, _attempt=1, _maximum=1, error=None):
+            if notify:
+                notify(event, attempt, maximum, error)
+        try:
+            return call(report)
+        except RuntimeError as exc:
+            transient = re.search(r'\bHTTP\s+(?:500|502|503|504)\b', str(exc))
+            if not transient or attempt == maximum:
+                raise
+            delay = GEMINI_RETRY_DELAYS[attempt - 1]
+            report('retry', error=f'{exc} Наступний запит через {delay} с.')
+            sleep(delay)
+
+
 def review_text_with_retry(chunk, subject, grade, api_key, notify=None):
-    """Сумісна назва; один виклик без автоматичних повторів API."""
-    if notify:
-        notify('request', 1, 1, None)
-    try:
-        answer = review_chunk(chunk, subject, grade, api_key)
-    except RuntimeError as exc:
-        if notify:
-            notify('failed', 1, 1, str(exc))
-        raise
-    if notify:
-        notify('success', 1, 1, None)
-    return answer
+    """Повторити лише невдалий виклик; успішні етапи використовують кеш agent."""
+    def request(report):
+        report('request')
+        try:
+            answer = review_chunk(chunk, subject, grade, api_key)
+        except RuntimeError as exc:
+            report('failed', error=str(exc))
+            raise
+        report('success')
+        return answer
+    return _retry_transient_gemini(request, notify)
+
+
+def review_visual_with_retry(items, subject, grade, api_key, notify=None):
+    """Успішні візуальні елементи не надсилаються повторно завдяки кешу."""
+    return _retry_transient_gemini(
+        lambda report: review_visual_batch(items, subject, grade, api_key, notify=report),
+        notify,
+    )
 
 
 def build_tz_report(review):
@@ -1279,7 +1309,25 @@ with upload:
     if ss.get("review_ui")!=signature:
         ss.pop("review_ui",None)
     progress_box=action.empty()
-    start=progress_box.button("Продовжити перевірку" if "review_ui" in ss else "Розпочати перевірку",type="primary",disabled=not(subject.strip() and uploads),use_container_width=True)
+    resume_box=action.empty()
+    resume_rendered = False
+    requested_resume = ss.pop("_review_resume_signature", None) == signature
+    clicked_start = progress_box.button("Продовжити перевірку" if "review_ui" in ss else "Розпочати перевірку",type="primary",disabled=not(subject.strip() and uploads),use_container_width=True)
+    start = bool((clicked_start or requested_resume) and subject.strip() and uploads)
+
+def _resume_current_review():
+    ss["_review_resume_signature"] = signature
+
+def show_resume_button():
+    """Індикатор не затуляє кнопку після паузи; клік явно запускає відновлення."""
+    global resume_rendered
+    if resume_rendered:
+        return
+    resume_rendered = True
+    resume_box.button("Продовжити перевірку", key="resume_paused_review",
+                      type="primary", use_container_width=True,
+                      on_click=_resume_current_review)
+
 def show_review_progress(value, text="Триває перевірка"):
     from html import escape
     text = escape(str(text))
@@ -1292,6 +1340,7 @@ if start and review_mode in ('general_full', 'content', 'tot_full'):
         except GeminiQuotaPaused as exc:
             st.warning(str(exc))
             start = False
+            show_resume_button()
 if start:
     show_review_progress(0, "Підготовка")
     ss.review_ui=signature
@@ -1302,7 +1351,7 @@ if not subject.strip() or ("review_ui" not in ss and not tools_visible):
     st.stop()
 if is_tot:
     if "review_ui" in ss:
-        render_tot_tz_review(subject,grade,mode,uploads,show_step,start,use_ai=review_mode=="tot_full",progress_callback=show_review_progress,upload_identity=file_fingerprint)
+        render_tot_tz_review(subject,grade,mode,uploads,show_step,start,use_ai=review_mode=="tot_full",progress_callback=show_review_progress,upload_identity=file_fingerprint,resume_callback=show_resume_button)
     st.stop()
 try:
     documents, upload_notes = selected_documents(mode, uploads, file_fingerprint)
@@ -2022,7 +2071,8 @@ if start:
                 elapsed = int(time.monotonic() - run_started)
                 timestamp = f'{elapsed // 60:02d}:{elapsed % 60:02d}'
                 ss.diagnostic_events.append(f'[{timestamp}] {level}: {label}')
-                diagnostic_slot.text("\n".join(ss.diagnostic_events[-100:]))
+                ss.diagnostic_events = ss.diagnostic_events[-100:]
+                diagnostic_slot.text("\n".join(ss.diagnostic_events))
 
             # Повторно використовуємо результати для точно
             # однакових текстових частин без нового запиту до Gemini.
@@ -2200,6 +2250,7 @@ if start:
                             update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)), label)
                             log_event(label)
                         elif event == 'retry':
+                            show_review_progress(last_progress[0], 'Очікування відновлення Gemini')
                             log_event(f'Gemini не відповів успішно ({error}). '
                                       f'Повторна спроба {attempt + 1}/{maximum} після паузи.', 'warning')
                         elif event == 'failed':
@@ -2290,6 +2341,7 @@ if start:
                             update_document(0.65 + 0.30 * (len(review['visual_results']) / max(total_visual, 1)), label)
                             log_event(label)
                         elif event == 'retry':
+                            show_review_progress(last_progress[0], 'Очікування відновлення Gemini')
                             log_event(f'Помилка Gemini ({error}). '
                                       f'Повторна спроба {attempt + 1}/{maximum} після паузи.', 'warning')
                         elif event == 'failed':
@@ -2331,7 +2383,7 @@ if start:
                                         len(review['visual_results']) + len(batch))
                         log_event(f'Візуальний пакет: {len(batch)} зображення; '
                                   f'перевірено {len(review["visual_results"])}/{total_visual}.')
-                        batch_results = review_visual_batch(
+                        batch_results = review_visual_with_retry(
                             batch, subject, grade, api_key, notify=visual_notice
                         )
                         for item in batch:
@@ -2417,7 +2469,7 @@ if start:
                     log_event(f'Помилка для {filename}: {type(exc).__name__}: {exc}', 'error')
                     if current_stage is not None:
                         current_stage.caption('Документ призупинено')
-                    if isinstance(exc, GeminiQuotaPaused) or any(f'HTTP {code}' in str(exc) for code in (429, 500, 502, 503, 504)) or "з'єднатися з Gemini" in str(exc):
+                    if isinstance(exc, GeminiQuotaPaused) or any(f'HTTP {code}' in str(exc) for code in (401, 403, 404, 429, 500, 502, 503, 504)) or "з'єднатися з Gemini" in str(exc):
                         log_event('Пакет призупинено через помилку Gemini; '
                                   'успішні частини збережено.', 'warning')
                         break
@@ -2441,6 +2493,7 @@ if start:
             )
             if run_had_errors:
                 show_review_progress(last_progress[0], 'Перевірку призупинено')
+                show_resume_button()
                 run_status.update(label='Перевірка призупинена: є помилки API або файлів',
                                   state='error', expanded=False)
                 st.warning('Деталі доступні в налаштуваннях → Діагностика системи. Успішні частини залишено в сесії, '
@@ -2451,6 +2504,7 @@ if start:
                                   state='complete', expanded=False)
             else:
                 show_review_progress(last_progress[0], 'Частковий результат')
+                show_resume_button()
                 run_status.update(label='Пакет опрацьовано частково', state='error', expanded=False)
                 st.warning('Частина роботи залишилася незавершеною. '
                            'Наявні результати доступні в поточній сесії; можна продовжити перевірку.')
