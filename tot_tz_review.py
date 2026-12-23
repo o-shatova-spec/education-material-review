@@ -31,7 +31,8 @@ from docx import Document
 
 # Використовуємо спільний засіб виявлення візуальних об’єктів із основного аналізатора.
 from visual_review import collect_visual_items
-from material_uploads import scan_documents
+from material_uploads import scan_documents_cached, cached_archive_inventory, upload_fingerprint
+from technical_matrix import matrix_workbook
 from pptx import Presentation
 
 from docx_page_counter import count_document_extent
@@ -79,11 +80,21 @@ DEFINITIONS = {
 
 
 def _component(name: str):
-    n = PurePosixPath(name.replace('\\', '/')).name.lower().replace('_', ' ').replace('-', ' ')
+    parts = name.replace(chr(92), '/').split('/')
+    if any(' '.join(p.lower().replace('_',' ').replace('-',' ').split()).startswith(
+            ('допоміжні файли','допоміжні матеріали','додаткові матеріали','additional files','auxiliary'))
+            for p in parts[:-1]):
+        return 'auxiliary'
+    n = PurePosixPath(name.replace(chr(92), '/')).name.lower()
+    n = ' '.join(re.sub(r'[_–—-]+',' ',n).split())
     if any(v in n for v in ('робочий зошит', 'робочий аркуш', 'worksheet')):
         return 'worksheet'
     if any(v in n for v in ('посібник учителя', 'посібник вчителя', 'учительський посібник',
-                            'конспект', 'teacher guide', 'методичний посібник')):
+                            'конспект', 'teacher guide', 'методичний посібник',
+                            'навчально методичні матеріали для вчительства',
+                            'навчально методичні матеріали для вчителя',
+                            'навчально методичні матеріали для учителя',
+                            'методичні матеріали для вчительства')):
         return 'teacher'
     if n.endswith('.pptx') or any(v in n for v in ('презентац', 'presentation', 'слайди')):
         return 'presentation'
@@ -101,8 +112,8 @@ def _lesson(path: str):
     return None
 
 
-def _files(source: str, uploads):
-    indexed, problems = scan_documents(source, uploads)
+def _files(source: str, uploads, fingerprint=None):
+    indexed, problems = scan_documents_cached(source, uploads, st.session_state, fingerprint=fingerprint)
     return [(item.name, item) for item in indexed], problems
 
 
@@ -225,13 +236,14 @@ def _font_check(doc):
     return 'Відхилень не підтверджено (частину шрифту не визначено)'
 
 
-def _extract(filename, raw, component):
+def _extract(filename, raw, component, *, include_text=True):
     ext = PurePosixPath(filename).suffix.lower()
     data = {'format': ext[1:].upper(), 'text': '', 'pages': None,
             'slides': None, 'ratio': '?', 'font': '—', 'pdf_confidence': None}
     if ext == '.docx':
         doc = Document(io.BytesIO(raw))
-        data['text'] = _text_docx(doc)
+        if include_text:
+            data['text'] = _text_docx(doc)
         data['font'] = _font_check(doc)
         extinfo = count_document_extent(filename, raw, fallback_count_extent)
         data['pages'] = extinfo.get('count')
@@ -240,7 +252,8 @@ def _extract(filename, raw, component):
     elif ext == '.pdf':
         with pymupdf.open(stream=raw, filetype='pdf') as pdf:
             data['pages'] = len(pdf)
-            data['text'] = '\n'.join(page.get_text('text') for page in pdf)
+            if include_text:
+                data['text'] = '\n'.join(page.get_text('text') for page in pdf)
         if component == 'presentation':
             n, info, conf = _pdf_slide_count(raw)
             data.update(slides=n, ratio='16:9 (усі)' if n is not None else '?',
@@ -249,8 +262,9 @@ def _extract(filename, raw, component):
         prs = Presentation(io.BytesIO(raw))
         data['slides'] = len(prs.slides)
         data['ratio'] = 'Так' if _ratio_ok(prs.slide_width, prs.slide_height) else 'Ні'
-        data['text'] = '\n'.join(shape.text for s in prs.slides for shape in s.shapes
-                                 if getattr(shape, 'has_text_frame', False))
+        if include_text:
+            data['text'] = '\n'.join(shape.text for s in prs.slides for shape in s.shapes
+                                     if getattr(shape, 'has_text_frame', False))
     return data
 
 
@@ -697,56 +711,14 @@ def _fmt_color(v):
     return ''
 
 
-def _xlsx_bytes(tables, notes, inventory=None):
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill, Alignment
-    from openpyxl.utils import get_column_letter
-    wb = Workbook()
-    files = wb.active
-    files.title = 'Облік матеріалів'
-    checks = wb.create_sheet('Відповідність ТЗ')
-    lessons = wb.create_sheet('Комплектність')
-    def append(ws, values):
-        ws.append(values)
-        for cell in ws[ws.max_row]:
-            if isinstance(cell.value, str):
-                cell.data_type = 's'
-    append(files, ['Урок','Файл','Компонент','Формат','Обсяг','Одиниця','Примітка'])
-    append(checks, ['Урок','Файл','Пункт ТЗ','Вимога','Результат','Обґрунтування'])
-    append(lessons, ['Урок','Посібник','Робочий аркуш','Презентація','Комплектність'])
-    groups = defaultdict(dict)
-    for item in sorted(inventory or [], key=lambda r: (r[0] is None, r[0] or 0, r[1])):
-        append(files, item)
-    for component, rows in tables.items():
-        for row in rows:
-            lesson = row['Урок']
-            filename = row.get('Файл', '')
-            status = row.get('Формат', '')
-            groups[lesson][component] = ('Наявний' if filename else 'Не знайдено' if status == 'Не знайдено' else 'Не перевірено')
-            if not inventory and filename:
-                append(files, [lesson, filename, component, status, row.get('Обсяг', row.get('Слайди (мін. 10)')), None, None])
-            for criterion, value in row.items():
-                if criterion not in ('Предмет','Клас','Урок','Файл'):
-                    append(checks, [lesson,filename,None,criterion,value,None])
-    for lesson, group in sorted(groups.items()):
-        flags = [group.get(c,'Не знайдено') for c in ('Конспект','Робочий аркуш','Презентація')]
-        append(lessons,[lesson,*flags,'Повний серед опрацьованих' if all(f == 'Наявний' for f in flags) else 'Неповний / не завершено'])
-    for note in dict.fromkeys(notes):
-        append(checks,[None,None,None,'Примітка',None,str(note)])
-    for ws in wb:
-        ws.freeze_panes = 'A2'
-        ws.auto_filter.ref = ws.dimensions
-        for cell in ws[1]:
-            cell.font = Font(bold=True,color='FFFFFF')
-            cell.fill = PatternFill('solid',fgColor='245B78')
-        for col in ws.columns:
-            ws.column_dimensions[get_column_letter(col[0].column)].width = min(70,max(15,max(len(str(c.value or '')) for c in col)+2))
-        for row in ws.iter_rows(min_row=2):
-            for cell in row:
-                cell.alignment = Alignment(vertical='top',wrap_text=True)
-    output = io.BytesIO()
-    wb.save(output)
-    return output.getvalue()
+def _xlsx_bytes(tables, notes, inventory=None, *, use_ai=True):
+    first = next((row for rows in tables.values() for row in rows), {})
+    # Retain actual ТОТ assessments and their existing values; the exporter
+    # only restores the approved column-by-criterion format.
+    return matrix_workbook(tables, list(dict.fromkeys(notes)), inventory or [],
+        subject=first.get('Предмет',''), grade=first.get('Клас'),
+        mode_note=('Комплексна перевірка ТОТ: локальні формальні критерії та отримані структуровані висновки ШІ.'
+                   if use_ai else 'Перевірка ТЗ ТОТ без ШІ: тільки формальні критерії; змістові критерії не оцінювалися.'))
 
 
 def _drive_connection():
@@ -816,7 +788,7 @@ def _checkpoint_download(state):
     return json.dumps(state, ensure_ascii=False, indent=2).encode('utf-8')
 
 
-def _render_tot_tables(tables, notes, inventory=None):
+def _render_tot_tables(tables, notes, inventory=None, *, use_ai=True):
     st.caption('Так — підтверджено перевіркою; Ні — встановлено невідповідність; '
                'Не підтверджено — доказів недостатньо; Частково — підтверджено частину вимоги. '
                'Змістові висновки ШІ ґрунтуються на перевірених цитатах та елементах слайдів.')
@@ -826,7 +798,7 @@ def _render_tot_tables(tables, notes, inventory=None):
             tab.dataframe(df.style.map(_fmt_color), hide_index=True,
                          use_container_width=True, height=min(510, 90 + 37 * len(df)))
     st.download_button('Завантажити три таблиці Excel',
-                       data=_xlsx_bytes(tables, notes, inventory),
+                       data=_xlsx_bytes(tables, notes, inventory, use_ai=use_ai),
                        file_name='perevirka_TZ_TOT.xlsx',
                        mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                        key='tot_download_xlsx')
@@ -834,12 +806,15 @@ def _render_tot_tables(tables, notes, inventory=None):
         for note in dict.fromkeys(notes):
             st.write(note)
 
-def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai=True, progress_callback=None):
-    files, issues = _files(mode, uploads)
+def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai=True, progress_callback=None, upload_identity=None):
+    fingerprint = upload_fingerprint(mode, uploads) if upload_identity is None else upload_identity
+    files, issues = _files(mode, uploads, fingerprint)
     recognized, problems = [], list(issues)
     for filename, raw in files:
         lesson = _lesson(filename)
         component = _component(filename)
+        if component == 'auxiliary':
+            continue
         if lesson is None or component is None:
             problems.append(f'{filename}: не встановлено номер уроку або компонент; пропущено')
             continue
@@ -861,13 +836,18 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
     checkpoint_key = 'tot_checkpoint_' + identity
     checkpoint_id_key = 'tot_checkpoint_id_' + identity
     name = _checkpoint_filename(identity)
+    drive_connection = None
+    last_saved_digest = None
     if checkpoint_key not in st.session_state:
         try:
-            drive, folder = _drive_connection()
+            drive_connection = _drive_connection()
+            drive, folder = drive_connection
             remote_id = _find_checkpoint(drive, folder, name)
             state = _load_checkpoint(drive, remote_id)
             st.session_state[checkpoint_key] = state
             st.session_state[checkpoint_id_key] = remote_id
+            if remote_id:
+                last_saved_digest = hashlib.sha256(json.dumps(state, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).digest()
         except Exception as exc:
             diagnostics.append('Не вдалося відновити контрольну точку Google Drive: ' + str(exc))
             st.session_state[checkpoint_key] = {
@@ -890,18 +870,36 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
     st.write(f'Збережено результатів за компонентами: **{len(done)}**; '
              f'повністю завершено уроків: **{len(complete)}/{len(all_lessons)}**.')
 
-    def persist():
-        nonlocal state
-        # Update session first; never discard valid progress on temporary Drive error.
+    local_pending = 0
+
+    def persist(force=False):
+        nonlocal state, drive_connection, last_saved_digest, local_pending
+        # Результат одразу доступний у сесії.
         st.session_state[checkpoint_key] = state
+        # Тільки локальні результати можна групувати: відновлення не коштує токенів.
+        # Для кожної успішної частини AI зберігаємо попередню гарантію запису одразу.
+        if not use_ai and not force:
+            local_pending += 1
+            if local_pending < 3:
+                return
+        payload = json.dumps(state, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        digest = hashlib.sha256(payload).digest()
+        if digest == last_saved_digest:
+            local_pending = 0
+            return
         try:
-            drive, folder = _drive_connection()
+            if drive_connection is None:
+                drive_connection = _drive_connection()
+            drive, folder = drive_connection
             file_id = st.session_state[checkpoint_id_key]
             if not file_id:
                 file_id = _find_checkpoint(drive, folder, name)
             new_id = _save_checkpoint(drive, folder, name, file_id, state)
             st.session_state[checkpoint_id_key] = new_id
+            last_saved_digest = digest
+            local_pending = 0
         except Exception as exc:
+            drive_connection = None
             note = 'Google Drive: прогрес збережено лише в поточній сесії. ' + str(exc)
             if note not in diagnostics:
                 diagnostics.append(note)
@@ -924,7 +922,6 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
 
     if start:
         show_step(3)
-        persist()
         if use_ai and not ai_key:
             st.error('GEMINI_API_KEY не налаштовано; змістову перевірку не запускали.')
             return
@@ -949,7 +946,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
             for fname, source in ordered:
                 try:
                     raw = source.getvalue()
-                    parsed = _extract(fname, raw, component)
+                    parsed = _extract(fname, raw, component, include_text=use_ai)
                     return fname, parsed, raw, source
                 except Exception as exc:
                     note = f'{fname}: помилка читання: {type(exc).__name__}: {exc}'
@@ -965,13 +962,12 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                              if any(f'{lesson}|{comp}' not in state['files']
                                     for comp in grouped[lesson])]
         current_lessons = remaining_lessons
-        persist()
         if not current_lessons:
             extraction.empty()
             st.success('Усі доступні уроки вже опрацьовані; результати відновлено.')
         else:
             counter = extraction
-            progress(0.15, text='Перевірка критеріїв Gemini')
+            progress(0.15, text='Перевірка критеріїв' if use_ai else 'Перевірка ТЗ без ШІ')
             halted = False
             for lesson_index, lesson in enumerate(current_lessons):
                 lesson_teacher_text = None
@@ -984,6 +980,10 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                     fkey = f'{lesson}|{component}'
                     if fkey in state['files']:
                         continue
+                    expected_count = len({f'{ln}|{comp}' for _, _, ln, comp in recognized})
+                    done_count = len(set(state['files']) & {f'{ln}|{comp}' for _, _, ln, comp in recognized})
+                    progress(min(.99, .15 + .85 * done_count / max(1, expected_count)),
+                             text=f'Компонент {done_count+1}/{expected_count}')
                     raw = visual_raw = None
                     chosen = choose_document(options, component)
                     if chosen is None:
@@ -994,6 +994,11 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                     if component == 'teacher':
                         lesson_teacher_text = parsed.get('text', '')
                     row = _base_row(subject.strip(), grade, lesson)
+                    for folder in reversed(fname.replace(chr(92), '/').split('/')[:-1]):
+                        match = re.match(r'(?i)^\s*урок\s*[_ .-]*\d{1,3}[ _.:–—-]+(.*)$', folder)
+                        if match:
+                            row['Тема уроку'] = match.group(1).strip()
+                            break
                     row['Файл'] = PurePosixPath(fname).name
                     if component == 'teacher':
                         row['Обсяг'] = f"{parsed['pages']} стор." if parsed['pages'] is not None else 'Не встановлено'
@@ -1053,6 +1058,9 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                         state['files'][fkey] = {'table': title, 'row': row,
                                                 'file_hash': _source_digest(source)}
                         persist()
+                        completed_now = len(set(state['files']) & {f'{ln}|{comp}' for _, _, ln, comp in recognized})
+                        progress(min(.99,.15+.85*completed_now/max(1,expected_count)),
+                                 text=f'Опрацьовано {completed_now}/{expected_count}')
                     except (GeminiQuotaPaused, GeminiTransientError, GeminiOutputError, SlideRenderingError) as exc:
                         # API-збій зупиняє пакет, не витрачаючи токени на наступні компоненти.
                         # Помилка локальної візуалізації не блокує інші компоненти.
@@ -1088,7 +1096,7 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
                 if halted:
                     break
             extraction.empty()
-
+        persist(force=True)
 
     # Show results even if Gemini failed or processing was interrupted.
     tables, notes = report_state()
@@ -1100,6 +1108,9 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
             progress_callback(1.0, 'Перевірку завершено')
         st.success('Перевірку пакета завершено.')
     elif start or any(tables.values()):
+        if progress_callback:
+            finished = len(expected & set(state['files']))
+            progress_callback(min(.99,.15+.85*finished/max(1,len(expected))), f'Частково: {finished}/{len(expected)}')
         st.warning(f'Перевірка неповна: залишилось компонентів — {len(pending)}; проблеми з файлами — {len(problems)}.')
     if diagnostics:
         st.caption('Є технічні повідомлення. Деталі — у діагностиці. За недоступності Drive завантажте резервну копію.')
@@ -1111,8 +1122,17 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
             selected = state.get('files', {}).get(f'{lesson}|{component}', {})
             is_selected = selected.get('file_hash') == _source_digest(raw) and selected.get('row', {}).get('Файл') == PurePosixPath(fname).name
             row = selected.get('row', {}) if is_selected else {}
-            inventory.append([lesson, fname, component or 'Не визначено', fmt, row.get('Обсяг', row.get('Слайди (мін. 10)')), 'слайди' if component == 'presentation' else 'сторінки', 'Основний опрацьований файл' if is_selected else 'Окремий результат не сформовано'])
-        _render_tot_tables(tables, notes, inventory)
+            inventory.append([lesson, fname, component or 'Не визначено', fmt, row.get('Обсяг', row.get('Слайди (мін. 10)')), 'слайди' if component == 'presentation' else 'сторінки', 'Основний опрацьований файл' if is_selected else 'Допоміжний матеріал; лише облік' if component=='auxiliary' else 'Окремий результат не сформовано'])
+        if mode == 'ZIP-архів' and uploads is not None:
+            try:
+                for entry in cached_archive_inventory(mode, uploads, st.session_state, fingerprint=fingerprint):
+                    name = entry['name']
+                    inventory.append([_lesson(name),name,'Допоміжний матеріал' if _component(name)=='auxiliary' else 'Інший файл',
+                                      PurePosixPath(name).suffix[1:].upper() or 'Без розширення',
+                                      None,None,'Лише облік; зміст не перевірявся.'])
+            except (OSError, BadZipFile, RuntimeError, ValueError) as exc:
+                notes.append(f'Не вдалося сформувати інвентар додаткових файлів: {exc}')
+        _render_tot_tables(tables, notes, inventory, use_ai=use_ai)
     with st.expander('Діагностика'):
         for note in dict.fromkeys(diagnostics + problems):
             st.write(note)
