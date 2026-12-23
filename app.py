@@ -27,7 +27,8 @@ from tot_tz_review import render_tot_tz_review
 from material_uploads import (MAX_ARCHIVE_BYTES, MAX_DOCUMENT_BYTES,
                               scan_documents_cached, cached_archive_inventory, upload_fingerprint)
 from technical_matrix import matrix_workbook, TABLE_HEADERS, TEACHER_CONTENT, WORKSHEET_CONTENT, PRESENTATION_CONTENT
-from gemini_limits import GeminiQuotaPaused, get_request_status, resume_requests
+from gemini_limits import GeminiQuotaPaused
+from model_router import observe_routes, AIRouterError, AIRouterPaused
 
 
 def _volume_cache(key, compute):
@@ -890,49 +891,27 @@ STATUS_MARKER = {
 }
 
 
-# Повторюємо лише явно відхилені тимчасовою серверною помилкою запити.
-# Тайм-аут може означати, що сервер уже обробив запит; його не повторюємо
-# автоматично. HTTP 429 також не повторюємо без відновлення квоти.
-GEMINI_RETRY_DELAYS = (15, 30, 60)
-
-
-def _retry_transient_gemini(call, notify=None, *, sleep=time.sleep):
-    maximum = len(GEMINI_RETRY_DELAYS) + 1
-    for attempt in range(1, maximum + 1):
-        def report(event, _attempt=1, _maximum=1, error=None):
+def review_text_with_retry(chunk, subject, grade, api_key, notify=None, *, stage_cache=None, stage_checkpoint=None):
+    """Збережена назва; резервні маршрути працюють всередині кожного API-запиту."""
+    if notify:
+        notify('request', 1, 1, None)
+    with observe_routes(lambda message: notify('route', 1, 1, message) if notify else None):
+        try:
+            answer = review_chunk(chunk, subject, grade, api_key,
+                                  stage_cache=stage_cache, stage_checkpoint=stage_checkpoint)
+        except RuntimeError as exc:
             if notify:
-                notify(event, attempt, maximum, error)
-        try:
-            return call(report)
-        except RuntimeError as exc:
-            transient = re.search(r'\bHTTP\s+(?:500|502|503|504)\b', str(exc))
-            if not transient or attempt == maximum:
-                raise
-            delay = GEMINI_RETRY_DELAYS[attempt - 1]
-            report('retry', error=f'{exc} Наступний запит через {delay} с.')
-            sleep(delay)
-
-
-def review_text_with_retry(chunk, subject, grade, api_key, notify=None):
-    """Повторити лише невдалий виклик; успішні етапи використовують кеш agent."""
-    def request(report):
-        report('request')
-        try:
-            answer = review_chunk(chunk, subject, grade, api_key)
-        except RuntimeError as exc:
-            report('failed', error=str(exc))
+                notify('failed', 1, 1, str(exc))
             raise
-        report('success')
-        return answer
-    return _retry_transient_gemini(request, notify)
+    if notify:
+        notify('success', 1, 1, None)
+    return answer
 
 
-def review_visual_with_retry(items, subject, grade, api_key, notify=None):
-    """Успішні візуальні елементи не надсилаються повторно завдяки кешу."""
-    return _retry_transient_gemini(
-        lambda report: review_visual_batch(items, subject, grade, api_key, notify=report),
-        notify,
-    )
+def review_visual_with_retry(items, subject, grade, api_key, notify=None, *, visual_cache=None, partial_checkpoint=None):
+    with observe_routes(lambda message: notify('route', 1, 1, message) if notify else None):
+        return review_visual_batch(items, subject, grade, api_key, notify=notify,
+                                   visual_cache=visual_cache, partial_checkpoint=partial_checkpoint)
 
 
 def build_tz_report(review):
@@ -1274,7 +1253,7 @@ with upload:
         uploads=st.file_uploader("Перетягніть файли сюди або оберіть на комп’ютері",type=["zip"] if zipped else ["pdf","docx","pptx"],accept_multiple_files="directory" if mode=="Папка" else not zipped,key="local_"+mode+epoch)
     if uploads:
         ss.pop("drive_item",None)
-    st.caption(("ZIP до 500 МБ · " if zipped else "")+"До 100 МБ на документ. Для перевірки ШІ файли передаються Gemini. Завантажуйте лише дозволені матеріали без персональних даних.")
+    st.caption(("ZIP до 500 МБ · " if zipped else "")+"До 100 МБ на документ. Для перевірки ШІ фрагменти матеріалів передаються налаштованим провайдерам ШІ. Завантажуйте лише дозволені матеріали без персональних даних.")
     drive,action=st.columns(2)
     with drive.popover("Додати з Google Drive",icon=":material/add_to_drive:"):
         if uploads:
@@ -1333,14 +1312,8 @@ def show_review_progress(value, text="Триває перевірка"):
     text = escape(str(text))
     value = max(0, min(100, int(value * 100)))
     progress_box.markdown(f'<div role="progressbar" aria-valuenow="{value}" aria-valuemin="0" aria-valuemax="100" style="position:relative;background:#dcefe2;border-radius:8px;overflow:hidden;height:44px"><div style="position:absolute;inset:0 auto 0 0;width:{value}%;background:#078638"></div><div style="position:relative;text-align:center;line-height:44px;font-weight:700;color:#102d20;text-shadow:0 0 3px white">{text} · {value}%</div></div>', unsafe_allow_html=True)
-if start and review_mode in ('general_full', 'content', 'tot_full'):
-    if get_request_status()['quota_paused']:
-        try:
-            resume_requests()
-        except GeminiQuotaPaused as exc:
-            st.warning(str(exc))
-            start = False
-            show_resume_button()
+# Не блокуємо весь ансамбль через квоту однієї моделі.
+# model_router самостійно перевіряє доступність конкретного маршруту.
 if start:
     show_review_progress(0, "Підготовка")
     ss.review_ui=signature
@@ -1351,7 +1324,13 @@ if not subject.strip() or ("review_ui" not in ss and not tools_visible):
     st.stop()
 if is_tot:
     if "review_ui" in ss:
-        render_tot_tz_review(subject,grade,mode,uploads,show_step,start,use_ai=review_mode=="tot_full",progress_callback=show_review_progress,upload_identity=file_fingerprint,resume_callback=show_resume_button)
+        def tot_route_notice(message):
+            events = ss.setdefault("diagnostic_events", [])
+            events.append(message)
+            ss.diagnostic_events = events[-100:]
+            diagnostic_slot.text("\n".join(ss.diagnostic_events))
+        with observe_routes(tot_route_notice):
+            render_tot_tz_review(subject,grade,mode,uploads,show_step,start,use_ai=review_mode=="tot_full",progress_callback=show_review_progress,upload_identity=file_fingerprint,resume_callback=show_resume_button)
     st.stop()
 try:
     documents, upload_notes = selected_documents(mode, uploads, file_fingerprint)
@@ -2057,6 +2036,7 @@ if start:
     else:
         visual_calls = 0
         run_had_errors = False
+        router_paused = False
         run_started = time.monotonic()
         total_documents = len(documents)
         overall = None
@@ -2243,20 +2223,29 @@ if start:
                     total_saved = len(review['results'])
                     log_event(f'Текст: {total_saved}/{total_text} частин уже збережено.')
 
+                    def save_partial_ai():
+                        try:
+                            save_review_progress(key, review)
+                            log_event("Проміжний успішний етап ШІ збережено в Google Drive.", "success")
+                        except Exception as exc:
+                            log_event(f"Не вдалося зберегти проміжний етап: {type(exc).__name__}: {exc}", "warning")
+
                     def text_notice(event, attempt, maximum, error):
                         if event == 'request':
-                            label = (f'Очікування Gemini: текстова частина {chunk_no}/{total_text}, '
+                            label = (f'Очікування ШІ: текстова частина {chunk_no}/{total_text}, '
                                      f'спроба {attempt}/{maximum}…')
                             update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)), label)
                             log_event(label)
+                        elif event == 'route':
+                            log_event(str(error))
                         elif event == 'retry':
-                            show_review_progress(last_progress[0], 'Очікування відновлення Gemini')
+                            show_review_progress(last_progress[0], 'Очікування відновлення ШІ')
                             log_event(f'Gemini не відповів успішно ({error}). '
                                       f'Повторна спроба {attempt + 1}/{maximum} після паузи.', 'warning')
                         elif event == 'failed':
-                            log_event(f'Запит до Gemini не завершився: {error}', 'error')
+                            log_event(f'Запит до ШІ не завершився: {error}', 'error')
                         elif event == 'success':
-                            log_event(f'Gemini відповів на текстову частину {chunk_no}/{total_text}.', 'success')
+                            log_event(f'ШІ відповів на текстову частину {chunk_no}/{total_text}.', 'success')
 
                     for chunk in review['chunks']:
                         ckey = str(chunk['number'])
@@ -2275,12 +2264,18 @@ if start:
                                 'success',
                             )
                         else:
+                            # Кеш лише поточного незавершеного фрагмента:
+                            # стадія 1 не повторюється після збою стадії 2.
+                            pending_stages = review.setdefault('ai_stage_pending', {}).setdefault(ckey, {})
+                            checkpoint_dirty = True
                             result = review_text_with_retry(
                                 chunk,
                                 subject,
                                 grade,
                                 api_key,
                                 notify=text_notice,
+                                stage_cache=pending_stages,
+                                stage_checkpoint=save_partial_ai,
                             )
 
                         review['results'][ckey] = {
@@ -2292,6 +2287,8 @@ if start:
                         text_result_cache[fingerprint] = (
                             review['results'][ckey]
                         )
+                        # Повний результат уже в review['results']; не роздуваємо checkpoint.
+                        review.get('ai_stage_pending', {}).pop(ckey, None)
                         
                         checkpoint_dirty = True
                         # Завжди зберігаємо нову успішну відповідь Gemini.
@@ -2336,18 +2333,20 @@ if start:
 
                     def visual_notice(event, attempt, maximum, error):
                         if event == 'request':
-                            label = (f'Очікування Gemini: візуальний пакет до об’єкта '
+                            label = (f'Очікування ШІ: візуальний пакет до об’єкта '
                                      f'{visual_no}/{total_visual}, спроба {attempt}/{maximum}…')
                             update_document(0.65 + 0.30 * (len(review['visual_results']) / max(total_visual, 1)), label)
                             log_event(label)
+                        elif event == 'route':
+                            log_event(str(error))
                         elif event == 'retry':
-                            show_review_progress(last_progress[0], 'Очікування відновлення Gemini')
+                            show_review_progress(last_progress[0], 'Очікування відновлення ШІ')
                             log_event(f'Помилка Gemini ({error}). '
                                       f'Повторна спроба {attempt + 1}/{maximum} після паузи.', 'warning')
                         elif event == 'failed':
                             log_event(f'Візуальний аналіз не завершився: {error}', 'error')
                         elif event == 'success':
-                            log_event(f'Gemini відповів на візуальний пакет (до {visual_no}/{total_visual}).', 'success')
+                            log_event(f'ШІ відповів на візуальний пакет (до {visual_no}/{total_visual}).', 'success')
 
                     # Групуємо ще не перевірені зображення по два: менше HTTP-запитів
                     # без вилучення жодного зображення чи змішування висновків.
@@ -2383,8 +2382,11 @@ if start:
                                         len(review['visual_results']) + len(batch))
                         log_event(f'Візуальний пакет: {len(batch)} зображення; '
                                   f'перевірено {len(review["visual_results"])}/{total_visual}.')
+                        checkpoint_dirty = True
                         batch_results = review_visual_with_retry(
-                            batch, subject, grade, api_key, notify=visual_notice
+                            batch, subject, grade, api_key, notify=visual_notice,
+                            visual_cache=review.setdefault('ai_visual_pending', {}),
+                            partial_checkpoint=save_partial_ai,
                         )
                         for item in batch:
                             review['visual_results'][item['id']] = {
@@ -2424,6 +2426,9 @@ if start:
                         len(review['visual_results']) == len(visual_items)
                     )
 
+                    if review['visual_complete'] and review.get('ai_visual_pending'):
+                        review.pop('ai_visual_pending', None)
+                        checkpoint_dirty = True
                     # Окремо фіксуємо обмеження повноти перевірки.
                     review['visual_limitations'] = [
                         str(note) for note in notes
@@ -2466,11 +2471,12 @@ if start:
                     if review is not None:
                         review['errors'].append(f'{type(exc).__name__}: {exc}')
                     run_had_errors = True
+                    router_paused = isinstance(exc, AIRouterPaused)
                     log_event(f'Помилка для {filename}: {type(exc).__name__}: {exc}', 'error')
                     if current_stage is not None:
                         current_stage.caption('Документ призупинено')
-                    if isinstance(exc, GeminiQuotaPaused) or any(f'HTTP {code}' in str(exc) for code in (401, 403, 404, 429, 500, 502, 503, 504)) or "з'єднатися з Gemini" in str(exc):
-                        log_event('Пакет призупинено через помилку Gemini; '
+                    if isinstance(exc, (GeminiQuotaPaused, AIRouterError)) or any(f'HTTP {code}' in str(exc) for code in (401, 403, 404, 429, 500, 502, 503, 504)) or "з'єднатися з Gemini" in str(exc):
+                        log_event('Пакет призупинено через недоступність ШІ; '
                                   'успішні частини збережено.', 'warning')
                         break
                 finally:
@@ -2492,7 +2498,7 @@ if start:
                 for k in active_keys
             )
             if run_had_errors:
-                show_review_progress(last_progress[0], 'Перевірку призупинено')
+                show_review_progress(last_progress[0], 'Пауза: доступні моделі вичерпано' if router_paused else 'Перевірку призупинено')
                 show_resume_button()
                 run_status.update(label='Перевірка призупинена: є помилки API або файлів',
                                   state='error', expanded=False)
