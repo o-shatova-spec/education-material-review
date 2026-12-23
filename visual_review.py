@@ -11,16 +11,13 @@ import re
 import hashlib
 from copy import deepcopy
 from io import BytesIO
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 import pymupdf
 
-from agent import API_URL, MODEL
-from gemini_limits import (wait_for_request_slot, pause_after_quota_error,
-                           record_response_usage)
+from agent import MODEL
+from model_router import generate_content
 
 MAX_ITEMS = None  # Усі об'єкти, без обрізання документа на 80-му.
 MAX_INLINE_BYTES = 3_000_000
@@ -405,7 +402,10 @@ def _validated_result(entry):
         return None
     if status == 'Виявлено' and not findings:
         return None
-    return {'status': status, 'summary': summary, 'findings': cleaned}
+    result = {'status': status, 'summary': summary, 'findings': cleaned}
+    if isinstance(entry.get('model'), str) and entry['model']:
+        result['model'] = entry['model']
+    return result
 
 
 def _request_visual_json(items, subject, grade, api_key, model, notify):
@@ -430,40 +430,15 @@ def _request_visual_json(items, subject, grade, api_key, model, notify):
             'responseMimeType': 'application/json'
         },
     }
-    request = Request(
-        f'{API_URL}/{model}:generateContent',
-        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-        headers={'x-goog-api-key': api_key, 'Content-Type': 'application/json'},
-        method='POST'
-    )
     if notify:
         notify('request', 1, 1, None)
-    # Один виклик. Без повторів 429, 5xx чи тайм-ауту: сервер міг уже витратити
-    # токени, навіть якщо клієнт не отримав відповідь.
     try:
-        wait_for_request_slot()
-        with urlopen(request, timeout=120) as response:
-            response_data = json.load(response)
-        record_response_usage(response_data)
-    except HTTPError as exc:
+        response_data = generate_content(payload, api_key, preferred_model=model)
+    except RuntimeError as exc:
         if notify:
-            notify('failed', 1, 1, f'HTTP {exc.code}')
-        if exc.code == 429:
-            pause_after_quota_error(exc.headers.get('Retry-After') if exc.headers else None)
-            raise RuntimeError('Вичерпано квоту Gemini API (HTTP 429).') from None
-        if exc.code in (401, 403):
-            raise RuntimeError('Немає доступу до Gemini API (HTTP 401/403).') from None
-        if exc.code == 404:
-            raise RuntimeError(f'Модель {model} не знайдено (HTTP 404).') from None
-        raise RuntimeError(f'Помилка Gemini API: HTTP {exc.code}.') from None
-    except (URLError, TimeoutError):
-        if notify:
-            notify('failed', 1, 1, 'Помилка з’єднання або тайм-аут')
-        raise RuntimeError('Проблема з підключенням до Gemini API.') from None
-    except (ValueError, UnicodeError):
-        if notify:
-            notify('failed', 1, 1, 'Некоректна відповідь API')
-        raise RuntimeError('Gemini повернув некоректну відповідь API.') from None
+            notify('failed', 1, 1, str(exc))
+        raise
+    actual_model = response_data.get("_review_model") or ("google/" + model)
 
     if not isinstance(response_data, dict):
         raise RuntimeError('Gemini повернув некоректну структуру відповіді.')
@@ -491,11 +466,13 @@ def _request_visual_json(items, subject, grade, api_key, model, notify):
     entries = parsed.get('results') if isinstance(parsed, dict) else None
     if not isinstance(entries, list):
         raise RuntimeError('У відповіді Gemini відсутній список результатів.')
-    return entries
+    # Перезаписуємо будь-яке поле model, згенероване самою моделлю.
+    return [{**entry, "model": actual_model} if isinstance(entry, dict) else entry
+            for entry in entries]
 
 
 def review_visual_batch(items, subject, grade, api_key, model=MODEL,
-                        notify=None, *, visual_cache=None):
+                        notify=None, *, visual_cache=None, partial_checkpoint=None):
     """Аналізує 1–2 елементи; повертає {id: результат}.
 
     Готові елементи не надсилаються повторно. Якщо пакет неповний, коректні
@@ -538,14 +515,18 @@ def review_visual_batch(items, subject, grade, api_key, model=MODEL,
                 item_id = entry.get('id')
                 if isinstance(item_id, str) and item_id in expected:
                     by_id[item_id].append(entry)
+        added = False
         for item_id, matches in by_id.items():
             if len(matches) != 1:
                 continue
             result = _validated_result(matches[0])
             if result is not None:
                 cache[keys[item_id]] = result
+                added = True
         missing = [i for i in ids if _validated_result(cache.get(keys[i])) is None]
         if missing:
+            if added and partial_checkpoint is not None:
+                partial_checkpoint()
             if notify:
                 notify('failed', 1, 1, 'Неповний або некоректний висновок')
             raise RuntimeError(
