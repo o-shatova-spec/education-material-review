@@ -101,7 +101,8 @@ class _ExpandedLimit(ValueError):
 
 
 class _ZipScanner:
-    def __init__(self):
+    def __init__(self, inventory=None):
+        self.inventory = inventory
         self.files = []
         self.issues = []
         self.expanded = 0
@@ -154,9 +155,11 @@ class _ZipScanner:
                     continue
                 lower = name.lower()
                 nested = lower.endswith('.zip')
-                if not nested and not lower.endswith(EXTENSIONS):
-                    continue
                 full_name = f'{prefix}/{name}' if prefix else name
+                if not nested and not lower.endswith(EXTENSIONS):
+                    if self.inventory is not None:
+                        self.inventory.append({'name': full_name, 'size': entry.file_size})
+                    continue
                 limit = MAX_ARCHIVE_BYTES if nested else MAX_DOCUMENT_BYTES
                 if not 0 < entry.file_size <= limit:
                     self.issues.append(
@@ -211,7 +214,7 @@ class _ZipScanner:
             self.temporary = None
 
 
-def scan_documents(mode, uploads):
+def scan_documents(mode, uploads, *, inventory=None):
     """Повернути (список MaterialFile, список попереджень).
 
     Сумісно з попередньою версією app.py та tot_tz_review.py.
@@ -222,7 +225,7 @@ def scan_documents(mode, uploads):
     if mode == 'ZIP-архів':
         if uploads is None:
             return files, issues
-        scanner = _ZipScanner()
+        scanner = _ZipScanner(inventory=inventory)
         try:
             if _stream_size(uploads) > MAX_ARCHIVE_BYTES:
                 return files, ['ZIP перевищує ліміт 500 МБ.']
@@ -262,3 +265,61 @@ def scan_documents(mode, uploads):
         except _READ_ERRORS as exc:
             issues.append(f'{name}: не вдалося прочитати документ: {exc}')
     return files, issues
+
+
+# Тримати індекс тільки у сесії конкретного користувача. Не використовувати
+# st.cache_resource/data для матеріалів: це глобальні кеші сервера.
+def upload_fingerprint(mode, uploads):
+    """SHA-256 усіх завантажень без копіювання ZIP у пам'ять."""
+    sources = [uploads] if mode == 'ZIP-архів' and uploads is not None else (uploads or [])
+    items = []
+    for source in sources:
+        try:
+            view = source.getbuffer()
+        except AttributeError:
+            original = source.tell()
+            try:
+                source.seek(0)
+                digest = hashlib.sha256()
+                while True:
+                    chunk = source.read(READ_SIZE)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                value = digest.digest()
+            finally:
+                source.seek(original)
+        else:
+            try:
+                value = hashlib.sha256(view).digest()
+            finally:
+                view.release()
+        items.append((str(getattr(source, 'name', '')), value))
+    return tuple(items)
+
+
+def scan_documents_cached(mode, uploads, session, *, slot='main', fingerprint=None):
+    """Повторне читання того самого архіву використовує готовий індекс.
+
+    Допускаємо тільки один поточний архів на слот (головний / масовий облік).
+    Новий вміст або назва примусово викликають нову перевірку.
+    """
+    cache = session.setdefault('_material_upload_index_v2', {})
+    identity = (mode, upload_fingerprint(mode, uploads) if fingerprint is None else fingerprint)
+    saved = cache.get(slot)
+    if saved is not None and saved[0] == identity:
+        return list(saved[1]), list(saved[2])
+    # Звільняємо попередні вкладені тимчасові архіви, якщо більше не використовуються.
+    cache.pop(slot, None)
+    extra = []
+    files, warnings = scan_documents(mode, uploads, inventory=extra)
+    cache[slot] = (identity, tuple(files), tuple(warnings), tuple(extra))
+    return list(files), list(warnings)
+
+
+def cached_archive_inventory(mode, uploads, session, *, slot='main', fingerprint=None):
+    """Облік інших файлів усіх рівнів ZIP без повторного розпакування."""
+    if mode != 'ZIP-архів' or uploads is None:
+        return []
+    scan_documents_cached(mode, uploads, session, slot=slot, fingerprint=fingerprint)
+    return [dict(item) for item in session['_material_upload_index_v2'][slot][3]]
