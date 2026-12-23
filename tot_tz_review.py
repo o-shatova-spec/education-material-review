@@ -11,6 +11,7 @@ import hashlib
 import os
 import subprocess
 import tempfile
+import time
 import io
 import json
 import re
@@ -460,7 +461,7 @@ def _matching_pdf_presentation(options, original_name, pptx_slides):
 
 
 def _gemini_json(parts, api_key, model, expected=None):
-    """Один запит Gemini з валідацією; без автоматичних повторів."""
+    """Валідація відповіді, обмежені повтори явно відхилених HTTP 5xx."""
     response_schema = None
     if expected == 'visual':
         response_schema = {
@@ -503,18 +504,25 @@ def _gemini_json(parts, api_key, model, expected=None):
     body = {'contents': [{'role': 'user', 'parts': parts}],
             'generationConfig': config}
     url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-    wait_for_request_slot()
-    with httpx.Client(timeout=120.0) as client:
-        try:
-            response = client.post(url, params={'key': api_key}, json=body)
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
-            raise GeminiTransientError('Gemini: помилка з’єднання; автоматичний повтор вимкнено.') from exc
-    status = response.status_code
+    # Той самий HTTP-запит, лише якщо сервер явно повернув тимчасову помилку.
+    # Успішні відповіді та невизначені результати після тайм-ауту не повторюємо.
+    delays = (15, 30, 60)
+    for attempt in range(len(delays) + 1):
+        wait_for_request_slot()
+        with httpx.Client(timeout=120.0) as client:
+            try:
+                response = client.post(url, params={'key': api_key}, json=body)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                raise GeminiTransientError('Gemini: помилка з’єднання; автоматичний повтор вимкнено.') from exc
+        status = response.status_code
+        if status not in (500, 502, 503, 504) or attempt == len(delays):
+            break
+        time.sleep(delays[attempt])
     if status == 429:
         pause_after_quota_error(response.headers.get('Retry-After'))
         raise GeminiQuotaPaused('Gemini HTTP 429: квоту вичерпано; нові запити призупинено.')
     if status in (500, 502, 503, 504):
-        raise GeminiTransientError(f'Gemini HTTP {status}; автоматичний повтор вимкнено.')
+        raise GeminiTransientError(f'Gemini HTTP {status}; вичерпано спроби автоматичного відновлення.')
     if status >= 400:
         raise RuntimeError(f'Gemini HTTP {status}; перевірка не виконана.')
     try:
@@ -806,7 +814,7 @@ def _render_tot_tables(tables, notes, inventory=None, *, use_ai=True):
         for note in dict.fromkeys(notes):
             st.write(note)
 
-def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai=True, progress_callback=None, upload_identity=None):
+def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai=True, progress_callback=None, upload_identity=None, resume_callback=None):
     fingerprint = upload_fingerprint(mode, uploads) if upload_identity is None else upload_identity
     files, issues = _files(mode, uploads, fingerprint)
     recognized, problems = [], list(issues)
@@ -1112,6 +1120,8 @@ def render_tot_tz_review(subject, grade, mode, uploads, show_step, start, use_ai
             finished = len(expected & set(state['files']))
             progress_callback(min(.99,.15+.85*finished/max(1,len(expected))), f'Частково: {finished}/{len(expected)}')
         st.warning(f'Перевірка неповна: залишилось компонентів — {len(pending)}; проблеми з файлами — {len(problems)}.')
+        if pending and resume_callback:
+            resume_callback()
     if diagnostics:
         st.caption('Є технічні повідомлення. Деталі — у діагностиці. За недоступності Drive завантажте резервну копію.')
     if any(tables.values()):
