@@ -20,17 +20,49 @@ from visual_review import collect_visual_items, review_visual_item, review_visua
 import time
 from zipfile import ZipFile, BadZipFile
 
-from tz_checks import check_file_volume, check_presentation_pdf, count_extent as tz_count_extent
+from tz_checks import check_file_volume as _check_file_volume, check_presentation_pdf, count_extent as tz_count_extent
 from docx_page_counter import count_document_extent
 from google_sheet_volume_writer import preview as preview_sheet_volume, write as write_sheet_volume, SHEET_ID
 from tot_tz_review import render_tot_tz_review
-from material_uploads import MAX_ARCHIVE_BYTES, MAX_DOCUMENT_BYTES, scan_documents
+from material_uploads import (MAX_ARCHIVE_BYTES, MAX_DOCUMENT_BYTES,
+                              scan_documents_cached, cached_archive_inventory, upload_fingerprint)
+from technical_matrix import matrix_workbook, TABLE_HEADERS, TEACHER_CONTENT, WORKSHEET_CONTENT, PRESENTATION_CONTENT
 from gemini_limits import GeminiQuotaPaused, get_request_status, resume_requests
+
+
+def _volume_cache(key, compute):
+    """Кеш тільки невеликих результатів у сесії, не байтів матеріалів."""
+    from copy import deepcopy
+    cache = st.session_state.setdefault('_verified_volume_cache_v1', {})
+    if key in cache:
+        result = cache.pop(key)
+        cache[key] = result
+        return deepcopy(result)
+    result = compute()
+    extent = result.get('extent', result)
+    # Збої рендерингу не кешуємо як успішний результат.
+    if extent.get('count') is not None:
+        cache[key] = deepcopy(result)
+        if len(cache) > 1200:
+            cache.pop(next(iter(cache)))
+    return result
 
 
 def count_extent(filename, content):
     """Єдиний підрахунок PDF, PPTX і DOCX без Gemini."""
-    return count_document_extent(filename, content, tz_count_extent)
+    key = ('count', filename.rsplit('.', 1)[-1].lower(),
+           hashlib.sha256(content).digest())
+    return _volume_cache(key, lambda: count_document_extent(filename, content, tz_count_extent))
+
+
+def check_file_volume(filename, content, component, **kwargs):
+    """Повторно використовує повну формальну перевірку незмінного документа."""
+    key = ('technical', filename.rsplit('.', 1)[-1].lower(), component,
+           tuple(sorted(kwargs.items())), hashlib.sha256(content).digest())
+    result = _volume_cache(key, lambda: _check_file_volume(filename, content, component=component, **kwargs))
+    result['filename'] = filename
+    return result
+
 
 st.set_page_config(page_title='Перевірка навчальних матеріалів', page_icon='📚', layout='wide')
 st.markdown("""<style>
@@ -110,6 +142,7 @@ def reset_inputs():
     for k in list(ss):
         if k.startswith("subject_") or k in {"lesson_title","selected_review_tool","selected_mode","general_choice","tot_choice","ui_grade","ui_kind","ui_mode","drive_item","review_ui"}:
             del ss[k]
+    ss.pop("_material_upload_index_v2",None)
     ss.ui_epoch=ss.get("ui_epoch",0)+1
 
 epoch=str(ss.get("ui_epoch",0))
@@ -502,10 +535,10 @@ def csv_bytes(findings):
 
 # ---------------- ПАКЕТНА КОМПЛЕКСНА ЕКСПЕРТИЗА ----------------
 # Мовна перевірка, передбачена agent.py, залишається без змін.
-def selected_documents(mode, source_files):
+def selected_documents(mode, source_files, fingerprint=None):
     # Індекс архіву містить тільки метадані та посилання на джерело.
     # Байти документа завантажуються в пам'ять лише під час його перевірки.
-    indexed, warnings = scan_documents(mode, source_files)
+    indexed, warnings = scan_documents_cached(mode, source_files, st.session_state, fingerprint=fingerprint)
     documents = [
         {'key': item.sha256 + ':' + item.name, 'name': item.name,
          'file': item, 'size': item.size}
@@ -513,6 +546,231 @@ def selected_documents(mode, source_files):
     ]
     unique = {item['key']: item for item in documents}
     return list(unique.values()), warnings
+
+
+CORE_COMPONENTS = ('teacher_guide', 'worksheet', 'presentation')
+COMPONENT_TITLES = {
+    'teacher_guide':'Посібник / матеріали для вчительства',
+    'worksheet':'Робочий аркуш учнівства',
+    'presentation':'Презентація',
+    'auxiliary':'Допоміжний матеріал',
+    None:'Тип не визначено',
+}
+
+def _normalized_material_name(value):
+    return ' '.join(re.sub(r'[_\-–—]+', ' ', str(value).casefold()).split())
+
+def detect_component(filename):
+    parts = str(filename).replace(chr(92), '/').split('/')
+    folders = [_normalized_material_name(p) for p in parts[:-1]]
+    if any(p.startswith(('допоміжні файли', 'додаткові матеріали', 'допоміжні матеріали', 'additional files', 'auxiliary')) for p in folders):
+        return 'auxiliary'
+    name = _normalized_material_name(parts[-1])
+    if any(word in name for word in ('робочий аркуш','робочого аркуша','робочий зошит','worksheet')):
+        return 'worksheet'
+    if any(word in name for word in (
+        'посібник вчителя','учительський посібник','посібник учителя',
+        'вчительський посібник','посібник для вчительства','методичний посібник',
+        'навчально методичні матеріали для вчительства',
+        'навчально методичні матеріали для вчителя',
+        'навчально методичні матеріали для учителя',
+        'методичні матеріали для вчительства','teacher guide','конспект',
+    )):
+        return 'teacher_guide'
+    if name.endswith('.pptx') or any(word in name for word in ('презентац','presentation','слайди')):
+        return 'presentation'
+    return None
+
+def lesson_info(filename):
+    parts = str(filename).replace(chr(92), '/').split('/')
+    # Explicit lesson folders take precedence over arbitrary numbers in filenames.
+    for part in list(reversed(parts[:-1])) + [parts[-1]]:
+        m = re.match(r'(?i)^\s*урок\s*[_ .-]*(\d{1,3})(?=[ _.:–—-]|$)\s*[ _.:–—-]*\s*(.*)$', part)
+        if m and int(m.group(1)) > 0:
+            tail = m.group(2).strip()
+            if part == parts[-1]:
+                tail = re.sub(r'\.(?:docx|pptx|pdf|xlsx|csv|ipynb|py)$', '', tail, flags=re.I)
+            return int(m.group(1)), tail
+    for part in list(reversed(parts[:-1])) + [parts[-1]]:
+        m = re.match(r'^\s*(\d{1,3})(?=[ _.:–—-]|$)\s*[ _.:–—-]*\s*(.*)$', part)
+        if m and int(m.group(1)) > 0:
+            return int(m.group(1)), m.group(2).strip() if part != parts[-1] else ''
+    return None, ''
+
+def archive_extra_inventory(mode, uploads, fingerprint=None):
+    """Метадані інших файлів на всіх рівнях; ZIP-контейнери не є матеріалами."""
+    output = []
+    try:
+        for entry in cached_archive_inventory(mode, uploads, st.session_state, fingerprint=fingerprint):
+            name = entry['name']
+            number, title = lesson_info(name)
+            output.append({'name':name, 'lesson_number':number, 'lesson_title':title,
+                           'component':detect_component(name),
+                           'format':name.rsplit('.',1)[-1].upper() if '.' in name.rsplit('/',1)[-1] else 'Без розширення',
+                           'size':entry['size']})
+        return output, []
+    except Exception as exc:
+        return output, [f'Не вдалося сформувати інвентар інших файлів ZIP: {exc}']
+
+
+def _technical_status(status):
+    status = str(status or '').strip().casefold()
+    if status in ('відповідає', 'відповідає вимозі щодо обсягу'):
+        return 'Відповідає'
+    if status in ('не відповідає', 'грубе порушення'):
+        return 'Не відповідає'
+    if 'не перевірено' in status or 'не оцінено' in status:
+        return 'Не перевірено повністю' if 'повністю' in status else 'Не перевірено'
+    return 'Потребує уточнення'
+
+def _aggregate_status(statuses):
+    statuses = list(statuses)
+    if not statuses:
+        return 'Не перевірено'
+    if 'Не відповідає' in statuses:
+        return 'Не відповідає'
+    if 'Не перевірено' in statuses:
+        return 'Не перевірено'
+    if 'Не перевірено повністю' in statuses:
+        return 'Не перевірено повністю'
+    if 'Потребує уточнення' in statuses:
+        return 'Потребує уточнення'
+    return 'Відповідає'
+
+def _criterion_for(documents, prefix):
+    values = []
+    for row in documents:
+        checks = [c for c in (row.get('volume') or {}).get('checks', [])
+                  if str(c.get('requirement','')).casefold().startswith(prefix.casefold())]
+        values.extend(_technical_status(c.get('status')) for c in checks)
+        if not checks:
+            values.append('Не перевірено')
+    return _aggregate_status(values)
+
+def structured_report(rows, notes=(), *, subject='', grade=None, extra_files=(), lesson_title='', ai_mode=False):
+    """Звіт у попередньому затвердженому форматі; оцінки беруться лише з перевірок."""
+    tables = {k:[] for k in TABLE_HEADERS}
+    groups = {}
+    details = []
+    inventory = []
+    unknown = []
+    labels = {'teacher_guide':'Конспект','worksheet':'Робочий аркуш','presentation':'Презентація'}
+    rows = list(rows)
+    extra_files = list(extra_files)
+    def location(row):
+        number, title = lesson_info(row['name'])
+        if row.get('lesson_number') is not None:
+            number = row['lesson_number']
+        return number, title or row.get('lesson_title') or lesson_title or ''
+    def kind_of(r):
+        return r.get('component') or (r.get('volume') or {}).get('component')
+    def note(n,k,name,criterion,status,explanation):
+        details.append({'lesson':n,'component':k,'file':name,'criterion':criterion,'status':status,'explanation':explanation})
+    def indicator(docs,prefix):
+        status=_criterion_for(docs,prefix)
+        return {'Відповідає':'Так','Не відповідає':'Ні','Не перевірено повністю':'Частково (не всі елементи перевірено)',
+                'Потребує уточнення':'Потребує уточнення','Не перевірено':'Не перевірено'}.get(status,'Не перевірено')
+    def counts(docs,kind):
+        parts=[]
+        for r in docs:
+            v=r.get('volume') or {}
+            extent=v.get('extent') or {}
+            number=extent.get('count')
+            if number is None:
+                parts.append('Не встановлено')
+                continue
+            unit=extent.get('unit')
+            quantity=f'{number} ' + ('слайдів' if unit=='слайди' else 'стор.')
+            if kind=='teacher_guide':
+                parts.append(quantity)  # Не застосовуємо чвертну норму до уроку.
+                continue
+            if kind=='presentation' and unit!='слайди':
+                parts.append(quantity+' (PDF; слайди не підтверджено)')
+                continue
+            volume_checks=[c for c in v.get('checks',[]) if str(c.get('requirement','')).startswith('мінімально')]
+            status=_aggregate_status(_technical_status(c.get('status')) for c in volume_checks)
+            suffix={'Відповідає':' ✓','Не відповідає':' — Ні','Потребує уточнення':' — Частково',
+                    'Не перевірено':' — Не перевірено','Не перевірено повністю':' — Не перевірено повністю'}.get(status,' — Не перевірено')
+            parts.append(quantity+suffix)
+        return ' / '.join(parts) if parts else 'Не знайдено'
+    for r in rows:
+        n,title=location(r)
+        kind=kind_of(r)
+        if n is not None:
+            g=groups.setdefault(n,{'title':'','rows':[]})
+            if title and not g['title']:g['title']=title
+            g['rows'].append(r)
+        else:
+            unknown.append(r)
+        v=r.get('volume') or {}
+        extent=v.get('extent') or {}
+        filename=r['name'].rsplit('/',1)[-1]
+        comp=COMPONENT_TITLES.get(kind,'Тип не визначено')
+        inventory.append({'lesson':n,'component':comp,'file':filename,'format':extent.get('format') or r['name'].rsplit('.',1)[-1].upper(),
+                          'volume':extent.get('count'),'unit':extent.get('unit'),'path':r['name'],
+                          'note':r.get('error') or v.get('note')})
+        if kind=='auxiliary':
+            if r.get('error'):
+                note(n,comp,filename,'Облік допоміжного матеріалу','Не перевірено',str(r['error']))
+            continue
+        checks=v.get('checks',[])
+        if not checks:
+            note(n,comp,filename,'Автоматична перевірка','Не перевірено',r.get('error') or v.get('note') or 'Тип не визначено.')
+        for check in checks:
+            note(n,comp,filename,check.get('requirement','Вимога'),_technical_status(check.get('status')),
+                 (str(check.get('clause') or '')+' · '+str(check.get('explanation') or '')).strip(' ·'))
+    for r in extra_files:
+        n,title=location(r)
+        if n is not None:
+            g=groups.setdefault(n,{'title':'','rows':[]})
+            if title and not g['title']:g['title']=title
+        inventory.append({'lesson':n,'component':COMPONENT_TITLES.get(kind_of(r),'Інший файл'),'file':r['name'].rsplit('/',1)[-1],
+                          'format':r.get('format'),'path':r['name'],'note':'Лише облік; код, дані та інші допоміжні файли не перевірялися.'})
+    # Preserve rows without a lesson number, but do not invent a lesson or merge
+    # unrelated unnumbered files as if they were one complete lesson.
+    numbered = [(n,g) for n,g in sorted(groups.items())]
+    unnumbered = [(None,{'title':location(r)[1],'rows':[r]}) for r in unknown if kind_of(r) in CORE_COMPONENTS]
+    complete_count=0
+    for n,g in numbered+unnumbered:
+        present={kind:[r for r in g['rows'] if kind_of(r)==kind] for kind in CORE_COMPONENTS}
+        missing=[COMPONENT_TITLES[k] for k,docs in present.items() if not docs]
+        if n is not None:
+            complete_count+=not missing
+            note(n,'Комплектність',None,'Наявність основних компонентів','Повний' if not missing else 'Неповний',
+                 'Усі три компоненти наявні.' if not missing else 'Не знайдено: '+', '.join(missing))
+        elif g['rows']:
+            note(None,'Комплектність',g['rows'][0]['name'],'Ідентифікація уроку','Не перевірено','Номер уроку не встановлено; файл показано окремим рядком.')
+        for k,docs in present.items():
+            if n is None and not docs:
+                continue
+            row={'Предмет':subject,'Клас':grade,'Урок':n if n is not None else 'Не встановлено',
+                 'Файл':' / '.join(r['name'].rsplit('/',1)[-1] for r in docs) if docs else 'Не знайдено',
+                 'Тема уроку':g['title'] or 'Не встановлено'}
+            row['Формат']=indicator(docs,'Формат файлу') if docs else 'Не знайдено'
+            if len(docs)>1:
+                note(n,COMPONENT_TITLES[k],row['Файл'],'Кілька файлів компонента','Потребує уточнення','Значення обсягу наведено окремо, не підсумовано; перевірки агреговано за всіма версіями.')
+            if k in ('teacher_guide','worksheet'):
+                row['Обсяг']=counts(docs,k)
+                row['Шрифт 14 пт']=indicator(docs,'Розмір шрифту') if docs else 'Не перевірено'
+            else:
+                row['Слайди (мін. 10)']=counts(docs,k)
+                row['16:9']=indicator(docs,'Пропорції 16:9') if docs else 'Не перевірено'
+            # A free-form expert narrative is not a validated result for these
+            # discrete criteria. Do not spend more tokens or guess statuses.
+            semantic=TEACHER_CONTENT if k=='teacher_guide' else WORKSHEET_CONTENT if k=='worksheet' else PRESENTATION_CONTENT
+            for criterion in semantic:
+                row[criterion]='Див. експертний звіт' if ai_mode and docs and all(r.get('expert_complete') for r in docs) else 'Не оцінювалося (без ШІ)' if not ai_mode else 'Не перевірено'
+            tables[labels[k]].append(row)
+    detail_summary=[
+        f'Предмет: {subject or "Не встановлено"}; клас: {grade if grade is not None else "Не встановлено"}.',
+        f'Уроків із встановленим номером: {len(numbered)}; повних комплектів: {complete_count}; основних документів: {sum(kind_of(r) in CORE_COMPONENTS for r in rows)}; інших файлів: {len(inventory)-sum(kind_of(r) in CORE_COMPONENTS for r in rows)}.',
+        'Обсяг аркуша: окремо «мінімально 1–2» (п. 3.2) і «мінімально 3–4» (п. 9.2). Слайди: «мінімально 10–15» (пп. 3.2, 4.3, 9.2). Верхнє значення інтервалу не є максимумом. За 10–14 слайдів обсяг потребує уточнення формулювання.',
+        'Обсяг посібника наведено фактично по файлах; чвертну норму не застосовано без підтвердження періоду.',
+        'Показники форматування оцінюються за фактично охопленими елементами документа. Деталі та межі перевірки наведено нижче.'
+    ]
+    return matrix_workbook(tables,detail_summary+list(notes)+details,inventory,
+                           subject=subject,grade=grade,
+                           mode_note='Формальні перевірки + наявний експертний звіт. Змістові клітинки без структурованого висновку не позначаються як «Так».' if ai_mode else 'Перевірка ТЗ без ШІ. Змістові критерії не оцінювалися; формальні критерії наведено за фактичними результатами локальних перевірок.')
 
 
 CRITERIA = [
@@ -1014,12 +1272,17 @@ with upload:
     if uploads and is_tot:
         st.caption("ТОТ · номер уроку має бути в назві файлу або папки. ")
     items=([uploads] if mode=="ZIP-архів" else uploads) if uploads else []
-    signature=(grade,subject,kind,review_mode,lesson_title,mode,tuple((v.name,hashlib.sha256(v.getbuffer()).digest()) for v in items))
+    file_fingerprint=upload_fingerprint(mode, uploads)
+    signature=(grade,subject,kind,review_mode,lesson_title,mode,file_fingerprint)
+    if not items:
+        ss.get("_material_upload_index_v2",{}).pop("main",None)
     if ss.get("review_ui")!=signature:
         ss.pop("review_ui",None)
     progress_box=action.empty()
     start=progress_box.button("Продовжити перевірку" if "review_ui" in ss else "Розпочати перевірку",type="primary",disabled=not(subject.strip() and uploads),use_container_width=True)
 def show_review_progress(value, text="Триває перевірка"):
+    from html import escape
+    text = escape(str(text))
     value = max(0, min(100, int(value * 100)))
     progress_box.markdown(f'<div role="progressbar" aria-valuenow="{value}" aria-valuemin="0" aria-valuemax="100" style="position:relative;background:#dcefe2;border-radius:8px;overflow:hidden;height:44px"><div style="position:absolute;inset:0 auto 0 0;width:{value}%;background:#078638"></div><div style="position:relative;text-align:center;line-height:44px;font-weight:700;color:#102d20;text-shadow:0 0 3px white">{text} · {value}%</div></div>', unsafe_allow_html=True)
 if start and review_mode in ('general_full', 'content', 'tot_full'):
@@ -1039,10 +1302,10 @@ if not subject.strip() or ("review_ui" not in ss and not tools_visible):
     st.stop()
 if is_tot:
     if "review_ui" in ss:
-        render_tot_tz_review(subject,grade,mode,uploads,show_step,start,use_ai=review_mode=="tot_full",progress_callback=show_review_progress)
+        render_tot_tz_review(subject,grade,mode,uploads,show_step,start,use_ai=review_mode=="tot_full",progress_callback=show_review_progress,upload_identity=file_fingerprint)
     st.stop()
 try:
-    documents, upload_notes = selected_documents(mode, uploads)
+    documents, upload_notes = selected_documents(mode, uploads, file_fingerprint)
 except Exception as exc:
     documents, upload_notes = [], [f'Помилка завантаження: {exc}']
 
@@ -1066,6 +1329,7 @@ with settings:
 
         component_options = {
             'Не визначено': None,
+            'Допоміжний матеріал': 'auxiliary',
             'Робочий аркуш учнівства': 'worksheet',
             'Презентація': 'presentation',
             'Посібник учителя': 'teacher_guide',
@@ -1075,42 +1339,6 @@ with settings:
             value: label
             for label, value in component_options.items()
         }
-
-        def detect_component(filename):
-            name = filename.replace('\\', '/').rsplit('/', 1)[-1].lower()
-            name = name.replace('_', ' ').replace('-', ' ')
-            name = ' '.join(name.split())
-
-            if any(word in name for word in (
-                'робочий аркуш',
-                'робочого аркуша',
-                'робочий зошит',
-                'worksheet',
-            )):
-                return 'worksheet'
-
-            if any(word in name for word in (
-                'посібник вчителя',
-                'учительський посібник',
-                'посібник учителя',
-                'учительський посібник',
-                'методичний посібник',
-                'teacher guide',
-            )):
-                return 'teacher_guide'
-
-            if any(word in name for word in (
-                'презентація',
-                'презентац',
-                'presentation',
-                'слайди',
-            )):
-                return 'presentation'
-
-            if name.endswith('.pptx'):
-                return 'presentation'
-
-            return None
 
         for document in documents:
             filename = document['name']
@@ -1155,13 +1383,14 @@ with settings:
     )
 
 
-    # Окремий кількісний облік без Gemini. Не змінює дані Google Sheets.
-    st.header("3. Підрахунок сторінок і слайдів без ШІ")
-    st.caption(
-        "Результати можна переглянути та експортувати в CSV. "
-        "DOCX рахуємо після локального перетворення в PDF через LibreOffice. "
-        "Серверна верстка може відрізнятися від Microsoft Word."
-    )
+    # Окремий кількісний облік лише за ввімкнених додаткових інструментів.
+    if tools_visible:
+        st.header("3. Підрахунок сторінок і слайдів без ШІ")
+        st.caption(
+            "Результати можна переглянути та експортувати в CSV. "
+            "DOCX рахуємо після локального перетворення в PDF через LibreOffice. "
+            "Серверна верстка може відрізнятися від Microsoft Word."
+        )
 
     COUNT_COLUMN_MAP = {
         ("teacher_guide", ".docx"): "C",
@@ -1174,15 +1403,7 @@ with settings:
 
 
     def lesson_number_from_filename(filename):
-        """Розпізнаємо лише явний номер на початку імені, не вгадуємо урок."""
-        normalized = filename.replace("\\", "/")
-        # У режимі «Папка» номер зазвичай стоїть у назві батьківської папки.
-        parts = normalized.split("/")
-        first_part = parts[-2] if len(parts) > 1 else parts[-1]
-        match = re.match(r"(?i)^(?:урок[ _.-]*)?(\d{1,3})(?=[ _.-]|$)", first_part)
-        if not match:
-            match = re.match(r"(?i)^(?:урок[ _.-]*)?(\d{1,3})(?=[ _.-]|$)", parts[-1])
-        return int(match.group(1)) if match else None
+        return lesson_info(filename)[0]
 
 
     def preliminary_tz_status(component, count):
@@ -1234,6 +1455,8 @@ with settings:
         lesson_no = int(selected_lesson) if selected_lesson else None
         doc["lesson_number"] = lesson_no
 
+        if not tools_visible:
+            continue
         try:
             extent = count_extent(filename, doc["file"].getvalue())
             count = extent.get("count")
@@ -1359,16 +1582,7 @@ with settings:
 
 
         def _bulk_type(path):
-            name = path.replace('\\', '/').rsplit('/', 1)[-1].lower()
-            name = ' '.join(name.replace('_', ' ').replace('-', ' ').split())
-            if any(x in name for x in ('робочий зошит', 'робочий аркуш', 'worksheet')):
-                return 'worksheet'
-            if any(x in name for x in ('учительський посібник', 'посібник учителя',
-                                      'посібник вчителя', 'teacher guide', 'методичний посібник')):
-                return 'teacher_guide'
-            if name.endswith('.pptx') or any(x in name for x in ('презентац', 'presentation')):
-                return 'presentation'
-            return None
+            return detect_component(path)
 
 
         @st.cache_data(show_spinner=False, max_entries=120)
@@ -1378,11 +1592,13 @@ with settings:
 
         def _bulk_archive(upload):
             rows = []
-            selected, issues = scan_documents('ZIP-архів', upload)
+            selected, issues = scan_documents_cached('ZIP-архів', upload, st.session_state, slot='bulk')
             for entry in selected:
                 name = entry.name
                 lesson = lesson_number_from_filename(name)
                 component = _bulk_type(name)
+                if component == 'auxiliary':
+                    continue
                 ext = '.' + name.rsplit('.', 1)[-1].lower()
                 column = COUNT_COLUMN_MAP.get((component, ext))
                 if lesson is None:
@@ -1443,18 +1659,18 @@ with settings:
                     bulk_digest = hashlib.sha256(bulk_zip.getbuffer())
                     bulk_digest.update(subject.encode('utf-8'))
                     bulk_digest.update(str(grade).encode('utf-8'))
-                    signature = bulk_digest.hexdigest()
+                    bulk_signature = bulk_digest.hexdigest()
                     if st.button('Перевірити запис у таблицю для всіх уроків',
                                  key='preview_bulk_sheet'):
                         try:
                             result = preview_sheet_volume(
                                 st.user.tokens.get('access'), bulk_rows, subject, grade
                             )
-                            st.session_state['bulk_sheet_proposal'] = (signature, result)
+                            st.session_state['bulk_sheet_proposal'] = (bulk_signature, result)
                         except Exception as exc:
                             st.error(f'Не вдалося відкрити таблицю: {exc}')
                     proposal_entry = st.session_state.get('bulk_sheet_proposal')
-                    if proposal_entry and proposal_entry[0] == signature:
+                    if proposal_entry and proposal_entry[0] == bulk_signature:
                         plan = proposal_entry[1]
                         if plan.get('proposed'):
                             st.dataframe(plan['proposed'], hide_index=True,
@@ -1593,21 +1809,16 @@ if tools_visible:
                 blocks, links = extract_document(doc["file"])
                 findings, total_chars = analyze(blocks, links)
 
-                volume = count_extent(
-                    doc["name"],
-                    doc["file"].getvalue()
-                )
-
                 component = doc.get("component")
                 volume_checks = []
-
-                if component:
-                    volume_result = check_file_volume(
-                        doc["name"],
-                        doc["file"].getvalue(),
-                        component=component
-                    )
+                document_bytes = doc["file"].getvalue()
+                if component in CORE_COMPONENTS:
+                    volume_result = check_file_volume(doc["name"], document_bytes, component=component)
+                    volume = volume_result["extent"]
                     volume_checks = volume_result.get("checks", [])
+                else:
+                    volume = count_extent(doc["name"], document_bytes)
+                document_bytes = None
 
             
                 extent_count = volume.get("count")
@@ -1745,82 +1956,49 @@ if tools_visible:
             )
 
 
-def structured_report(rows, notes=()):
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill, Alignment
-    from openpyxl.utils import get_column_letter
-    wb = Workbook()
-    files = wb.active
-    files.title = "Облік матеріалів"
-    checks = wb.create_sheet("Відповідність ТЗ")
-    lessons = wb.create_sheet("Комплектність")
-    files.append(["Урок", "Файл", "Компонент", "Формат", "Обсяг", "Одиниця", "Примітка"])
-    checks.append(["Урок", "Файл", "Пункт ТЗ", "Вимога", "Результат", "Обґрунтування"])
-    lessons.append(["Урок", "Посібник", "Робочий аркуш", "Презентація", "Комплектність"])
-    groups = {}
-    def lesson(row):
-        parts = row['name'].replace(chr(92), '/').split('/')
-        for part in reversed(parts):
-            m = re.match(r'(?i)^(?:урок[ _.-]*)?(\d{1,3})(?=[ _.-]|$)', part)
-            if m: return int(m.group(1))
-        return None
-    def append(ws, values):
-        ws.append(values)
-        for cell in ws[ws.max_row]:
-            if isinstance(cell.value, str): cell.data_type = 's'
-    for row in sorted(rows, key=lambda r: (lesson(r) is None, lesson(r) or 0, r['name'])):
-        n = lesson(row)
-        label = n if n is not None else 'Не встановлено'
-        v = row.get('volume') or {}
-        e = v.get('extent') or {}
-        component = v.get('component') or row.get('component') or 'Не визначено'
-        append(files, [label,row['name'],component,e.get('format'),e.get('count'),e.get('unit'),row.get('error') or v.get('note')])
-        for c in v.get('checks', []):
-            append(checks,[label,row['name'],c.get('clause'),c.get('requirement'),c.get('status'),c.get('explanation')])
-        if not v.get('checks'):
-            append(checks,[label,row['name'],None,'Автоматична перевірка','Не оцінено',row.get('error') or v.get('note')])
-        if n is not None: groups.setdefault(n,set()).add(component)
-    for n, components in sorted(groups.items()):
-        flags = [c in components for c in ('teacher_guide','worksheet','presentation')]
-        append(lessons,[n,*['Наявний' if f else 'Не знайдено' for f in flags],'Повний' if all(flags) else 'Неповний серед завантажених файлів'])
-    if any(lesson(r) is None for r in rows): append(lessons,['Не встановлено',None,None,None,'Комплектність не оцінено без номера уроку'])
-    for note in notes: append(files,[None,None,None,None,None,None,str(note)])
-    for ws in wb:
-        ws.freeze_panes = 'A2'
-        ws.auto_filter.ref = ws.dimensions
-        for c in ws[1]:
-            c.font = Font(bold=True,color='FFFFFF')
-            c.fill = PatternFill('solid',fgColor='245B78')
-        for col in ws.columns:
-            ws.column_dimensions[get_column_letter(col[0].column)].width = min(70,max(15,max(len(str(c.value or '')) for c in col)+2))
-        for row in ws.iter_rows(min_row=2):
-            for c in row: c.alignment = Alignment(vertical='top',wrap_text=True)
-    out = BytesIO()
-    wb.save(out)
-    return out.getvalue()
-
-
 if review_mode == "general_tz":
-    local_key = "local_tz_" + hashlib.sha256(repr(signature).encode()).hexdigest()
+    # The v2 key prevents old misclassified cached report rows being reused.
+    local_key = "local_tz_matrix_" + hashlib.sha256(repr((signature,[(d['key'],d.get('component'),d.get('lesson_number')) for d in documents])).encode()).hexdigest()
     if start:
         show_step(3)
+        previous_rows = {r['source_key']:r for r in ss.get(local_key, [])
+                         if 'source_key' in r and 'error' not in r and (r.get('volume') or {}).get('extent', {}).get('count') is not None}
         rows = []
         for i, doc in enumerate(documents, 1):
+            show_review_progress((i-1) / max(1,len(documents)), f'Документ {i}/{len(documents)}')
+            component = doc.get('component')
+            number, title = lesson_info(doc['name'])
+            if doc.get('lesson_number') is not None:
+                number = doc['lesson_number']
+            base = {'name':doc['name'],'source_key':doc['key'],'component':component,'lesson_number':number,
+                    'lesson_title':title or (lesson_title.strip() if lesson_title else '')}
+            previous = previous_rows.get(doc['key'])
+            if previous is not None:
+                rows.append(previous)
+                ss[local_key] = rows
+                show_review_progress(min(.99,i / max(1,len(documents))), f'Опрацьовано {i}/{len(documents)}')
+                continue
             try:
                 raw = doc['file'].getvalue()
-                component = doc.get('component')
-                volume = check_file_volume(doc['name'], raw, component=component) if component else {'extent':count_extent(doc['name'],raw),'checks':[], 'note':'Тип не визначено'}
-                rows.append({'name':doc['name'],'volume':volume,'component':component})
+                if component in CORE_COMPONENTS:
+                    volume = check_file_volume(doc['name'], raw, component=component)
+                else:
+                    volume = {'extent':count_extent(doc['name'],raw),'checks':[],
+                              'note':'Допоміжний матеріал (лише облік)' if component=='auxiliary' else 'Тип не визначено'}
+                rows.append({**base,'volume':volume})
             except Exception as exc:
-                rows.append({'name':doc['name'],'error':str(exc)})
+                rows.append({**base,'error':str(exc)})
+            finally:
+                raw = None
             ss[local_key] = rows
-            show_review_progress(i / max(1,len(documents)))
+            show_review_progress(min(.99,i / max(1,len(documents))), f'Опрацьовано {i}/{len(documents)}')
     rows = ss.get(local_key, [])
     if rows:
-        complete = len(rows)==len(documents) and not upload_notes and not any('error' in r for r in rows)
+        extra_files, inventory_notes = archive_extra_inventory(mode,uploads,file_fingerprint)
+        complete = len(rows)==len(documents) and not upload_notes and not inventory_notes and not any('error' in r for r in rows)
         show_step(4 if complete else 3)
-        show_review_progress(len(rows)/max(1,len(documents)) if complete else min(.99,len(rows)/max(1,len(documents))), "Опрацювання завершено" if complete else "Частковий результат")
-        st.download_button("Завантажити звіт", structured_report(rows, upload_notes), file_name="technical_review.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        show_review_progress(1.0 if complete else min(.99,len(rows)/max(1,len(documents))), "Опрацювання завершено" if complete else "Частковий результат")
+        st.download_button("Завантажити звіт", structured_report(rows, list(upload_notes)+inventory_notes, subject=subject.strip(), grade=grade, extra_files=extra_files, lesson_title=lesson_title), file_name="technical_review.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     st.stop()
 
 if start:
@@ -1833,6 +2011,7 @@ if start:
         run_started = time.monotonic()
         total_documents = len(documents)
         overall = None
+        last_progress = [0.0]
         show_review_progress(0)
 
         ss.diagnostic_events = []
@@ -1886,14 +2065,17 @@ if start:
                 run_status.update(label=f'Перевірка документа {doc_no}/{total_documents}', state='running')
                 log_event(f'Розпочато документ {doc_no}/{total_documents}: {filename}')
                 current_stage = None
+                checkpoint_dirty = False
 
                 def update_document(fraction, label):
                     # Оціночна частка роботи одного документа, НЕ показник стану сервера Gemini.
                     fraction = min(max(float(fraction), 0.0), 1.0)
                     if current_stage is not None:
                         current_stage.caption(label)
-                    completed_before = sum(bool(ss.batch_reviews.get(k, {}).get('text_complete') and ss.batch_reviews.get(k, {}).get('visual_complete') and not ss.batch_reviews.get(k, {}).get('visual_limitations')) for k in active_keys[:index])
-                    show_review_progress(min(0.99, (completed_before + fraction) / total_documents))
+                    # Рух показує опрацювання черги, а не кількість файлів
+                    # без зауважень; 100% тільки після перевірки повноти.
+                    last_progress[0] = max(last_progress[0], min(.99, (index + fraction) / total_documents))
+                    show_review_progress(last_progress[0], f'Документ {doc_no}/{total_documents}')
 
                 try:
                     update_document(0.02, 'Читання документа та підготовка тексту…')
@@ -1957,6 +2139,9 @@ if start:
 
                         st.session_state.batch_reviews[key] = review
 
+                    prior_flags = (review.get('text_complete'), review.get('visual_complete'), tuple(review.get('visual_limitations') or []))
+                    prior_metadata = (review.get('lesson_title'), review.get('tz_volume'))
+
                     # Очищаємо помилки попереднього запуску
                     # та оновлюємо назву уроку
                     review['errors'] = []
@@ -1966,25 +2151,18 @@ if start:
                     # Фактичний обсяг файлу визначається програмно, без Gemini.
                     if review_mode != "content":
                         file_bytes = doc['file'].getvalue()
-                        review['tz_volume'] = {
-                            'extent': count_extent(filename, file_bytes),
-                            'checks': [],
-                            'note': 'Тип матеріалу для перевірки ТЗ ще не визначено.',
-                        }
-                    
-                   
-                        # Перевіряємо обсяг відповідно до типу,
-                        # який користувач вибрав для цього файлу.
                         component = doc.get('component')
-
-                        if component:
+                        if component in CORE_COMPONENTS:
                             review['tz_volume'] = check_file_volume(
-                                filename,
-                                file_bytes,
-                                component=component,
+                                filename, file_bytes, component=component,
                             )
+                        else:
+                            review['tz_volume'] = {
+                                'extent': count_extent(filename, file_bytes),
+                                'checks': [],
+                                'note': 'Тип матеріалу для перевірки ТЗ ще не визначено.',
+                            }
 
-                    
                         log_event(
                             f"Обсяг файлу: {review['tz_volume']['extent']['count']} "
                             f"{review['tz_volume']['extent']['unit']}; "
@@ -1998,6 +2176,19 @@ if start:
                         review.pop("tz_volume", None)
 
                     file_bytes = None
+                    # Індекс прив'язаний до SHA-256, режиму, предмета та класу.
+                    # Повністю завершений файл не декодуємо вдруге лише заради
+                    # повторного показу звіту; неповні результати не пропускаємо.
+                    if (review.get('text_complete') and review.get('visual_complete')
+                            and not review.get('visual_limitations')
+                            and bool(review['chunks'])
+                            and len(review['results']) == len(review['chunks'])
+                            and review.get('visual_total', 0) > 0
+                            and len(review.get('visual_results', {})) == review['visual_total']):
+                        checkpoint_dirty = prior_metadata != (review.get('lesson_title'), review.get('tz_volume'))
+                        update_document(1.0, 'Використано завершену перевірку')
+                        log_event('Відновлено завершену перевірку без повторного аналізу тексту й зображень.', 'success')
+                        continue
                     total_text = len(review['chunks'])
                     total_saved = len(review['results'])
                     log_event(f'Текст: {total_saved}/{total_text} частин уже збережено.')
@@ -2051,20 +2242,16 @@ if start:
                             review['results'][ckey]
                         )
                         
-                        try:
-                            save_review_progress(key, review)
-                            log_event(
-                                f"Текстова частина {chunk_no}: "
-                                "результат збережено в Google Drive.",
-                                "success",
-                            )
-                        except Exception as exc:
-                            log_event(
-                                "Не вдалося зберегти контрольну точку: "
-                                f"{type(exc).__name__}: {exc}",
-                                "warning",
-                            )
-
+                        checkpoint_dirty = True
+                        # Завжди зберігаємо нову успішну відповідь Gemini.
+                        # Для копії з кешу об'єднуємо запис із наступним запитом або фіналом документа.
+                        if not cached_result:
+                            try:
+                                save_review_progress(key, review)
+                                checkpoint_dirty = False
+                                log_event(f"Текстова частина {chunk_no}: результат збережено в Google Drive.", "success")
+                            except Exception as exc:
+                                log_event(f"Не вдалося зберегти контрольну точку: {type(exc).__name__}: {exc}", "warning")
 
                         update_document(0.05 + 0.57 * (len(review['results']) / max(total_text, 1)),
                                         f'Текст перевірено: {len(review["results"])}/{total_text} частин')
@@ -2129,6 +2316,7 @@ if start:
                                 'location': item['location'],
                                 **cached,
                             }
+                            checkpoint_dirty = True
                             log_event(
                                 f"{item['location']}: використано кеш "
                                 'без запиту до Gemini.',
@@ -2156,8 +2344,10 @@ if start:
                                 batch_results[item['id']]
                             )
                             
+                        checkpoint_dirty = True
                         try:
                             save_review_progress(key, review)
+                            checkpoint_dirty = False
                             log_event(
                                 "Візуальний пакет збережено "
                                 "в Google Drive.",
@@ -2215,6 +2405,7 @@ if start:
                             'warning',
                         )
 
+                    checkpoint_dirty = checkpoint_dirty or prior_flags != (review.get('text_complete'), review.get('visual_complete'), tuple(review.get('visual_limitations') or []))
                     update_document(1.0 if review['text_complete'] and review['visual_complete'] and not review.get('visual_limitations') else 0.95, 'Підготовка результатів…')
                     log_event(f'Документ {doc_no}: текст {len(review["results"])}/{total_text}; '
                               f'зображення {len(review["visual_results"])}/{total_visual}.', 'success')
@@ -2232,6 +2423,13 @@ if start:
                         break
                 finally:
                     file_bytes = None
+                    if checkpoint_dirty:
+                        final_review = st.session_state.batch_reviews.get(key)
+                        if final_review is not None:
+                            try:
+                                save_review_progress(key, final_review)
+                            except Exception as exc:
+                                log_event(f"Не вдалося зберегти фінальну контрольну точку: {exc}", "warning")
                     elapsed_doc = int(time.monotonic() - document_started)
                     log_event(f'Час обробки документа: {elapsed_doc} с.')
 
@@ -2242,6 +2440,7 @@ if start:
                 for k in active_keys
             )
             if run_had_errors:
+                show_review_progress(last_progress[0], 'Перевірку призупинено')
                 run_status.update(label='Перевірка призупинена: є помилки API або файлів',
                                   state='error', expanded=False)
                 st.warning('Деталі доступні в налаштуваннях → Діагностика системи. Успішні частини залишено в сесії, '
@@ -2251,6 +2450,7 @@ if start:
                 run_status.update(label='Комплексну перевірку пакета завершено',
                                   state='complete', expanded=False)
             else:
+                show_review_progress(last_progress[0], 'Частковий результат')
                 run_status.update(label='Пакет опрацьовано частково', state='error', expanded=False)
                 st.warning('Частина роботи залишилася незавершеною. '
                            'Наявні результати доступні в поточній сесії; можна продовжити перевірку.')
@@ -2358,6 +2558,22 @@ if documents:
 
         if review_mode != "content":
           with reports_panel:
+            # Уніфікований Excel-звіт за наявними локальними результатами.
+            matrix_rows = []
+            for doc, key in zip(documents, active_keys):
+                saved_review = ss.batch_reviews.get(key) or {}
+                matrix_rows.append({'name':doc['name'],'component':doc.get('component'),
+                    'lesson_number':doc.get('lesson_number'),'lesson_title':doc.get('lesson_title',''),
+                    'volume':saved_review.get('tz_volume') or {},
+                    'expert_complete':bool(saved_review.get('text_complete') and saved_review.get('visual_complete') and not saved_review.get('visual_limitations')),
+                    'error':'; '.join(saved_review.get('errors',[])) if saved_review.get('errors') else None})
+            matrix_extras, matrix_notes = archive_extra_inventory(mode, uploads, file_fingerprint)
+            st.download_button('Завантажити таблиці ТЗ (Excel)',
+                data=structured_report(matrix_rows, list(upload_notes)+matrix_notes, subject=subject.strip(), grade=grade,
+                                       extra_files=matrix_extras, lesson_title=lesson_title, ai_mode=True),
+                file_name='technical_review.xlsx',
+                mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                key='download_tz_matrix_full')
             # Підготовка двох окремих звітів за уроком.
             lesson_name = lesson_title.strip() or 'Урок без зазначеної назви'
 
