@@ -1,3 +1,7 @@
 libreoffice-writer
 fonts-liberation
 fonts-dejavu-core
+hunspell
+hunspell-uk
+tesseract-ocr
+tesseract-ocr-ukr
