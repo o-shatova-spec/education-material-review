@@ -1,0 +1,2564 @@
+{
+  "edition": "2026",
+  "authority": "Національна комісія зі стандартів державної мови, рішення від 01.03.2026 № 47",
+  "effective": "2026-03-28",
+  "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+  "source_sha256": "E593956BFBA6737D991A76FA86970DB9C10A5CD7FD8895BAE67F2B9A950C3A92",
+  "coverage": "Початкова перевірена підмножина; не всі параграфи реалізовані. Редакторські рекомендації відокремлені від нормативних правил.",
+  "rules": [
+    {
+      "id": "AP01",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])пять(?![\\w’\\'ʼ-])",
+      "replacement": "п’ять",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пять"
+        ],
+        "negative": [
+          "п’ять"
+        ]
+      }
+    },
+    {
+      "id": "AP02",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])девять(?![\\w’\\'ʼ-])",
+      "replacement": "дев’ять",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "девять"
+        ],
+        "negative": [
+          "дев’ять"
+        ]
+      }
+    },
+    {
+      "id": "AP03",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])мясо(?![\\w’\\'ʼ-])",
+      "replacement": "м’ясо",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "мясо"
+        ],
+        "negative": [
+          "м’ясо"
+        ]
+      }
+    },
+    {
+      "id": "AP04",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])память(?![\\w’\\'ʼ-])",
+      "replacement": "пам’ять",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "память"
+        ],
+        "negative": [
+          "пам’ять"
+        ]
+      }
+    },
+    {
+      "id": "AP05",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])бурян(?![\\w’\\'ʼ-])",
+      "replacement": "бур’ян",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "бурян"
+        ],
+        "negative": [
+          "бур’ян"
+        ]
+      }
+    },
+    {
+      "id": "AP06",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])обєм(?![\\w’\\'ʼ-])",
+      "replacement": "об’єм",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "обєм"
+        ],
+        "negative": [
+          "об’єм"
+        ]
+      }
+    },
+    {
+      "id": "AP07",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])звязок(?![\\w’\\'ʼ-])",
+      "replacement": "зв’язок",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "звязок"
+        ],
+        "negative": [
+          "зв’язок"
+        ]
+      }
+    },
+    {
+      "id": "AP08",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])підїзд(?![\\w’\\'ʼ-])",
+      "replacement": "під’їзд",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "підїзд"
+        ],
+        "negative": [
+          "під’їзд"
+        ]
+      }
+    },
+    {
+      "id": "AP09",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])розяснення(?![\\w’\\'ʼ-])",
+      "replacement": "роз’яснення",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "розяснення"
+        ],
+        "negative": [
+          "роз’яснення"
+        ]
+      }
+    },
+    {
+      "id": "AP10",
+      "category": "Апостроф",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])відємний(?![\\w’\\'ʼ-])",
+      "replacement": "від’ємний",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "відємний"
+        ],
+        "negative": [
+          "від’ємний"
+        ]
+      }
+    },
+    {
+      "id": "SP01",
+      "category": "Спрощення приголосних",
+      "section": "§ 28",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])щастливий(?![\\w’\\'ʼ-])",
+      "replacement": "щасливий",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "щастливий"
+        ],
+        "negative": [
+          "щасливий"
+        ]
+      }
+    },
+    {
+      "id": "SP02",
+      "category": "Спрощення приголосних",
+      "section": "§ 28",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])користний(?![\\w’\\'ʼ-])",
+      "replacement": "корисний",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "користний"
+        ],
+        "negative": [
+          "корисний"
+        ]
+      }
+    },
+    {
+      "id": "SP03",
+      "category": "Спрощення приголосних",
+      "section": "§ 28",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])якістний(?![\\w’\\'ʼ-])",
+      "replacement": "якісний",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "якістний"
+        ],
+        "negative": [
+          "якісний"
+        ]
+      }
+    },
+    {
+      "id": "SP04",
+      "category": "Спрощення приголосних",
+      "section": "§ 28",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])тиждневий(?![\\w’\\'ʼ-])",
+      "replacement": "тижневий",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "тиждневий"
+        ],
+        "negative": [
+          "тижневий"
+        ]
+      }
+    },
+    {
+      "id": "SP05",
+      "category": "Спрощення приголосних",
+      "section": "§ 28",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])проїздний(?![\\w’\\'ʼ-])",
+      "replacement": "проїзний",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "проїздний"
+        ],
+        "negative": [
+          "проїзний"
+        ]
+      }
+    },
+    {
+      "id": "SP07",
+      "category": "Спрощення приголосних",
+      "section": "§ 28",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])вістник(?![\\w’\\'ʼ-])",
+      "replacement": "вісник",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "вістник"
+        ],
+        "negative": [
+          "вісник"
+        ]
+      }
+    },
+    {
+      "id": "PR01",
+      "category": "Префікси",
+      "section": "§ 31",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])зказати(?![\\w’\\'ʼ-])",
+      "replacement": "сказати",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "зказати"
+        ],
+        "negative": [
+          "сказати"
+        ]
+      }
+    },
+    {
+      "id": "PR03",
+      "category": "Префікси",
+      "section": "§ 31",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])зформувати(?![\\w’\\'ʼ-])",
+      "replacement": "сформувати",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "зформувати"
+        ],
+        "negative": [
+          "сформувати"
+        ]
+      }
+    },
+    {
+      "id": "PR04",
+      "category": "Префікси",
+      "section": "§ 31",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])зфотографувати(?![\\w’\\'ʼ-])",
+      "replacement": "сфотографувати",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "зфотографувати"
+        ],
+        "negative": [
+          "сфотографувати"
+        ]
+      }
+    },
+    {
+      "id": "PR05",
+      "category": "Префікси",
+      "section": "§ 31",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])зховати(?![\\w’\\'ʼ-])",
+      "replacement": "сховати",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "зховати"
+        ],
+        "negative": [
+          "сховати"
+        ]
+      }
+    },
+    {
+      "id": "PR06",
+      "category": "Префікси",
+      "section": "§ 31",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])зпитати(?![\\w’\\'ʼ-])",
+      "replacement": "спитати",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "зпитати"
+        ],
+        "negative": [
+          "спитати"
+        ]
+      }
+    },
+    {
+      "id": "PR07",
+      "category": "Префікси",
+      "section": "§ 31",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])зтворити(?![\\w’\\'ʼ-])",
+      "replacement": "створити",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "зтворити"
+        ],
+        "negative": [
+          "створити"
+        ]
+      }
+    },
+    {
+      "id": "PV01",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))яблука(?![\\w’'ʼ-])",
+      "replacement": "пів яблука",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-яблука",
+          "півяблука"
+        ],
+        "negative": [
+          "пів яблука",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV02",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))години(?![\\w’'ʼ-])",
+      "replacement": "пів години",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-години",
+          "півгодини"
+        ],
+        "negative": [
+          "пів години",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV03",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів[-‐‑]аркуша(?![\\w’'ʼ-])",
+      "replacement": "пів аркуша",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-аркуша"
+        ],
+        "negative": [
+          "пів аркуша",
+          "півострів",
+          "півкуля",
+          "піваркуша"
+        ]
+      }
+    },
+    {
+      "id": "PV04",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))відра(?![\\w’'ʼ-])",
+      "replacement": "пів відра",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-відра",
+          "піввідра"
+        ],
+        "negative": [
+          "пів відра",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV05",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))міста(?![\\w’'ʼ-])",
+      "replacement": "пів міста",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-міста",
+          "півміста"
+        ],
+        "negative": [
+          "пів міста",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV06",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів[-‐‑]острова(?![\\w’'ʼ-])",
+      "replacement": "пів острова",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-острова"
+        ],
+        "negative": [
+          "пів острова",
+          "півострів",
+          "півкуля",
+          "півострова"
+        ]
+      }
+    },
+    {
+      "id": "PV07",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))огірка(?![\\w’'ʼ-])",
+      "replacement": "пів огірка",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-огірка",
+          "півогірка"
+        ],
+        "negative": [
+          "пів огірка",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV08",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))ями(?![\\w’'ʼ-])",
+      "replacement": "пів ями",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-ями",
+          "півями"
+        ],
+        "negative": [
+          "пів ями",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV09",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))ящика(?![\\w’'ʼ-])",
+      "replacement": "пів ящика",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-ящика",
+          "півящика"
+        ],
+        "negative": [
+          "пів ящика",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV10",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів[-‐‑]дня(?![\\w’'ʼ-])",
+      "replacement": "пів дня",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-дня"
+        ],
+        "negative": [
+          "пів дня",
+          "півострів",
+          "півкуля",
+          "півдня"
+        ]
+      }
+    },
+    {
+      "id": "PV11",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))тижня(?![\\w’'ʼ-])",
+      "replacement": "пів тижня",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-тижня",
+          "півтижня"
+        ],
+        "negative": [
+          "пів тижня",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV12",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))року(?![\\w’'ʼ-])",
+      "replacement": "пів року",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-року",
+          "півроку"
+        ],
+        "negative": [
+          "пів року",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV13",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))кілометра(?![\\w’'ʼ-])",
+      "replacement": "пів кілометра",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-кілометра",
+          "півкілометра"
+        ],
+        "negative": [
+          "пів кілометра",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV14",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))метра(?![\\w’'ʼ-])",
+      "replacement": "пів метра",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-метра",
+          "півметра"
+        ],
+        "negative": [
+          "пів метра",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV15",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))Європи(?![\\w’'ʼ-])",
+      "replacement": "пів Європи",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-Європи",
+          "півЄвропи"
+        ],
+        "negative": [
+          "пів Європи",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV16",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))Києва(?![\\w’'ʼ-])",
+      "replacement": "пів Києва",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-Києва",
+          "півКиєва"
+        ],
+        "negative": [
+          "пів Києва",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "PV17",
+      "category": "Складні слова",
+      "section": "§ 36, п. 1, підп. 7, примітка",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пів(?:[-‐‑]|(?=[а-яіїєґ]))України(?![\\w’'ʼ-])",
+      "replacement": "пів України",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "пів-України",
+          "півУкраїни"
+        ],
+        "negative": [
+          "пів України",
+          "півострів",
+          "півкуля"
+        ]
+      }
+    },
+    {
+      "id": "Z01",
+      "category": "Складні займенники",
+      "section": "§ 39",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])будь\\s+який(?![\\w’\\'ʼ-])",
+      "replacement": "будь-який",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "будь який"
+        ],
+        "negative": [
+          "будь-який"
+        ]
+      }
+    },
+    {
+      "id": "Z02",
+      "category": "Складні займенники",
+      "section": "§ 39",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])будь\\s+яка(?![\\w’\\'ʼ-])",
+      "replacement": "будь-яка",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "будь яка"
+        ],
+        "negative": [
+          "будь-яка"
+        ]
+      }
+    },
+    {
+      "id": "Z03",
+      "category": "Складні займенники",
+      "section": "§ 39",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])будь\\s+які(?![\\w’\\'ʼ-])",
+      "replacement": "будь-які",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "будь які"
+        ],
+        "negative": [
+          "будь-які"
+        ]
+      }
+    },
+    {
+      "id": "Z04",
+      "category": "Складні займенники",
+      "section": "§ 39",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])хто\\s+небудь(?![\\w’\\'ʼ-])",
+      "replacement": "хто-небудь",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "хто небудь"
+        ],
+        "negative": [
+          "хто-небудь"
+        ]
+      }
+    },
+    {
+      "id": "Z05",
+      "category": "Складні займенники",
+      "section": "§ 39",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])що\\s+небудь(?![\\w’\\'ʼ-])",
+      "replacement": "що-небудь",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "що небудь"
+        ],
+        "negative": [
+          "що-небудь"
+        ]
+      }
+    },
+    {
+      "id": "Z06",
+      "category": "Складні займенники",
+      "section": "§ 39",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])казна\\s+хто(?![\\w’\\'ʼ-])",
+      "replacement": "казна-хто",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "казна хто"
+        ],
+        "negative": [
+          "казна-хто"
+        ]
+      }
+    },
+    {
+      "id": "A01",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])по\\s+перше(?![\\w’\\'ʼ-])",
+      "replacement": "по-перше",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "по перше"
+        ],
+        "negative": [
+          "по-перше"
+        ]
+      }
+    },
+    {
+      "id": "A02",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])по\\s+друге(?![\\w’\\'ʼ-])",
+      "replacement": "по-друге",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "по друге"
+        ],
+        "negative": [
+          "по-друге"
+        ]
+      }
+    },
+    {
+      "id": "A03",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])по\\s+третє(?![\\w’\\'ʼ-])",
+      "replacement": "по-третє",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "по третє"
+        ],
+        "negative": [
+          "по-третє"
+        ]
+      }
+    },
+    {
+      "id": "A04",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])по\\s+українськи(?![\\w’\\'ʼ-])",
+      "replacement": "по-українськи",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "по українськи"
+        ],
+        "negative": [
+          "по-українськи"
+        ]
+      }
+    },
+    {
+      "id": "A05",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])по\\s+людськи(?![\\w’\\'ʼ-])",
+      "replacement": "по-людськи",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "по людськи"
+        ],
+        "negative": [
+          "по-людськи"
+        ]
+      }
+    },
+    {
+      "id": "A06",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])де\\s+небудь(?![\\w’\\'ʼ-])",
+      "replacement": "де-небудь",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "де небудь"
+        ],
+        "negative": [
+          "де-небудь"
+        ]
+      }
+    },
+    {
+      "id": "A07",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])коли\\s+небудь(?![\\w’\\'ʼ-])",
+      "replacement": "коли-небудь",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "коли небудь"
+        ],
+        "negative": [
+          "коли-небудь"
+        ]
+      }
+    },
+    {
+      "id": "A08",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])будь\\s+коли(?![\\w’\\'ʼ-])",
+      "replacement": "будь-коли",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "будь коли"
+        ],
+        "negative": [
+          "будь-коли"
+        ]
+      }
+    },
+    {
+      "id": "A09",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])будь\\s+де(?![\\w’\\'ʼ-])",
+      "replacement": "будь-де",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "будь де"
+        ],
+        "negative": [
+          "будь-де"
+        ]
+      }
+    },
+    {
+      "id": "A10",
+      "category": "Прислівники",
+      "section": "§ 41, п. 3",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])будь\\s+куди(?![\\w’\\'ʼ-])",
+      "replacement": "будь-куди",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "будь куди"
+        ],
+        "negative": [
+          "будь-куди"
+        ]
+      }
+    },
+    {
+      "id": "CH01",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])неможу(?![\\w’\\'ʼ-])",
+      "replacement": "не можу",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "неможу"
+        ],
+        "negative": [
+          "не можу"
+        ]
+      }
+    },
+    {
+      "id": "CH02",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])неможемо(?![\\w’\\'ʼ-])",
+      "replacement": "не можемо",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "неможемо"
+        ],
+        "negative": [
+          "не можемо"
+        ]
+      }
+    },
+    {
+      "id": "CH03",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])неможуть(?![\\w’\\'ʼ-])",
+      "replacement": "не можуть",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "неможуть"
+        ],
+        "negative": [
+          "не можуть"
+        ]
+      }
+    },
+    {
+      "id": "CH04",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])незнаю(?![\\w’\\'ʼ-])",
+      "replacement": "не знаю",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "незнаю"
+        ],
+        "negative": [
+          "не знаю"
+        ]
+      }
+    },
+    {
+      "id": "CH05",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])незнаємо(?![\\w’\\'ʼ-])",
+      "replacement": "не знаємо",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "незнаємо"
+        ],
+        "negative": [
+          "не знаємо"
+        ]
+      }
+    },
+    {
+      "id": "CH06",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])небачу(?![\\w’\\'ʼ-])",
+      "replacement": "не бачу",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "небачу"
+        ],
+        "negative": [
+          "не бачу"
+        ]
+      }
+    },
+    {
+      "id": "CH07",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])нехочу(?![\\w’\\'ʼ-])",
+      "replacement": "не хочу",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "нехочу"
+        ],
+        "negative": [
+          "не хочу"
+        ]
+      }
+    },
+    {
+      "id": "CH08",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])неможна(?![\\w’\\'ʼ-])",
+      "replacement": "не можна",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "неможна"
+        ],
+        "negative": [
+          "не можна"
+        ]
+      }
+    },
+    {
+      "id": "CH09",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])нетреба(?![\\w’\\'ʼ-])",
+      "replacement": "не треба",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "нетреба"
+        ],
+        "negative": [
+          "не треба"
+        ]
+      }
+    },
+    {
+      "id": "CH10",
+      "category": "Частки",
+      "section": "§ 44, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’\\'ʼ-])недуже(?![\\w’\\'ʼ-])",
+      "replacement": "не дуже",
+      "kind": "правопис",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "недуже"
+        ],
+        "negative": [
+          "не дуже"
+        ]
+      }
+    },
+    {
+      "id": "N01",
+      "category": "Велика буква",
+      "section": "§ 54, п. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<!\\w)Верховна\\s+Рада\\s+України(?!\\w)",
+      "replacement": "Верховна Рада України",
+      "kind": "регістр",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "верховна рада україни"
+        ],
+        "negative": [
+          "Верховна Рада України"
+        ]
+      }
+    },
+    {
+      "id": "N02",
+      "category": "Велика буква",
+      "section": "§ 54, п. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<!\\w)Кабінет\\s+Міністрів\\s+України(?!\\w)",
+      "replacement": "Кабінет Міністрів України",
+      "kind": "регістр",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "кабінет міністрів україни"
+        ],
+        "negative": [
+          "Кабінет Міністрів України"
+        ]
+      }
+    },
+    {
+      "id": "N03",
+      "category": "Велика буква",
+      "section": "§ 54, п. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<!\\w)Конституційний\\s+Суд\\s+України(?!\\w)",
+      "replacement": "Конституційний Суд України",
+      "kind": "регістр",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "конституційний суд україни"
+        ],
+        "negative": [
+          "Конституційний Суд України"
+        ]
+      }
+    },
+    {
+      "id": "N04",
+      "category": "Велика буква",
+      "section": "§ 54, п. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<!\\w)Збройні\\s+Сили\\s+України(?!\\w)",
+      "replacement": "Збройні Сили України",
+      "kind": "регістр",
+      "explanation": "Перевірити написання відповідно до зазначеної норми; не виправляти цитати та спеціально наведені помилкові приклади автоматично.",
+      "examples": {
+        "positive": [
+          "збройні сили україни",
+          "Збройні сили України"
+        ],
+        "negative": [
+          "Збройні Сили України"
+        ]
+      }
+    },
+    {
+      "id": "L01",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bприйма(?:ти|є|ють|в|ла|ли|ємо)\\s+участь\\b",
+      "replacement": "брати участь (у відповідній формі)",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "приймати участь"
+        ],
+        "negative": [
+          "брати участь"
+        ]
+      }
+    },
+    {
+      "id": "L02",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bу\\s+відповідності\\s+до\\b",
+      "replacement": "відповідно до",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "у відповідності до"
+        ],
+        "negative": [
+          "відповідно до"
+        ]
+      }
+    },
+    {
+      "id": "L03",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bна\\s+протязі\\b",
+      "replacement": "протягом, якщо йдеться про час",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "на протязі години"
+        ],
+        "negative": [
+          "протягом години"
+        ]
+      }
+    },
+    {
+      "id": "L04",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bпо\\s+відношенню\\s+до\\b",
+      "replacement": "щодо / стосовно (за змістом)",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "по відношенню до"
+        ],
+        "negative": [
+          "стосовно"
+        ]
+      }
+    },
+    {
+      "id": "L05",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bпо\\s+причині\\b",
+      "replacement": "через / з причини",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "по причині"
+        ],
+        "negative": [
+          "через"
+        ]
+      }
+    },
+    {
+      "id": "L06",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bзгідно\\s+наказу\\b",
+      "replacement": "згідно з наказом",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "згідно наказу"
+        ],
+        "negative": [
+          "згідно з наказом"
+        ]
+      }
+    },
+    {
+      "id": "L07",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bвірна\\s+відповідь\\b",
+      "replacement": "правильна відповідь (якщо йдеться про правильність)",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "вірна відповідь"
+        ],
+        "negative": [
+          "правильна відповідь"
+        ]
+      }
+    },
+    {
+      "id": "L08",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bпривести\\s+приклад\\b",
+      "replacement": "навести приклад",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "привести приклад"
+        ],
+        "negative": [
+          "навести приклад"
+        ]
+      }
+    },
+    {
+      "id": "L09",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bнаступаюч(?:ий|ого|а|і)\\b",
+      "replacement": "перевірити значення; можливо, «наступний»",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "наступаючий урок"
+        ],
+        "negative": [
+          "наступний урок"
+        ]
+      }
+    },
+    {
+      "id": "L10",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bслідуюч(?:ий|а|е|і|ого|ому)\\b",
+      "replacement": "наступний (якщо йдеться про порядок)",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "слідуючий урок"
+        ],
+        "negative": [
+          "наступний урок"
+        ]
+      }
+    },
+    {
+      "id": "L11",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bне\\s+дивлячись\\s+на\\b",
+      "replacement": "незважаючи на (якщо виражено допуст)",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "не дивлячись на втому"
+        ],
+        "negative": [
+          "незважаючи на втому"
+        ]
+      }
+    },
+    {
+      "id": "L12",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "\\bв\\s+кінцевому\\s+рахунку\\b",
+      "replacement": "зрештою / у підсумку",
+      "kind": "рекомендація",
+      "explanation": "Контекстне слововживання або граматична конструкція. Це сигнал для редактора, не висновок за Українським правописом.",
+      "examples": {
+        "positive": [
+          "в кінцевому рахунку"
+        ],
+        "negative": [
+          "у підсумку"
+        ]
+      }
+    },
+    {
+      "id": "IJ01",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1; § 130, ч. 2, п. 2",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проект(?![\\w’'ʼ-])",
+      "replacement": "проєкт",
+      "kind": "правопис",
+      "explanation": "Перевірити написання іншомовного слова за чинною нормою; цитати та історичне написання потребують контексту.",
+      "examples": {
+        "positive": [
+          "проект"
+        ],
+        "negative": [
+          "проєкт"
+        ]
+      }
+    },
+    {
+      "id": "IJ02",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проекція(?![\\w’'ʼ-])",
+      "replacement": "проєкція",
+      "kind": "правопис",
+      "explanation": "Перевірити написання іншомовного слова за чинною нормою; цитати та історичне написання потребують контексту.",
+      "examples": {
+        "positive": [
+          "проекція"
+        ],
+        "negative": [
+          "проєкція"
+        ]
+      }
+    },
+    {
+      "id": "IJ03",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])траекторія(?![\\w’'ʼ-])",
+      "replacement": "траєкторія",
+      "kind": "правопис",
+      "explanation": "Перевірити написання іншомовного слова за чинною нормою; цитати та історичне написання потребують контексту.",
+      "examples": {
+        "positive": [
+          "траекторія"
+        ],
+        "negative": [
+          "траєкторія"
+        ]
+      }
+    },
+    {
+      "id": "IJ04",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])фейерверк(?![\\w’'ʼ-])",
+      "replacement": "феєрверк",
+      "kind": "правопис",
+      "explanation": "Перевірити написання іншомовного слова за чинною нормою; цитати та історичне написання потребують контексту.",
+      "examples": {
+        "positive": [
+          "фейерверк"
+        ],
+        "negative": [
+          "феєрверк"
+        ]
+      }
+    },
+    {
+      "id": "IJ05",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])конвейєр(?![\\w’'ʼ-])",
+      "replacement": "конвеєр",
+      "kind": "правопис",
+      "explanation": "Перевірити написання іншомовного слова за чинною нормою; цитати та історичне написання потребують контексту.",
+      "examples": {
+        "positive": [
+          "конвейєр"
+        ],
+        "negative": [
+          "конвеєр"
+        ]
+      }
+    },
+    {
+      "id": "COM01",
+      "category": "Складні слова",
+      "section": "§ 36, ч. 1, п. 4",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])відео-фільм(?![\\w’'ʼ-])",
+      "replacement": "відеофільм",
+      "kind": "правопис",
+      "explanation": "Перевірити написання складного іменника з незмінним іншомовним першим компонентом.",
+      "examples": {
+        "positive": [
+          "відео-фільм"
+        ],
+        "negative": [
+          "відеофільм"
+        ]
+      }
+    },
+    {
+      "id": "COM02",
+      "category": "Складні слова",
+      "section": "§ 36, ч. 1, п. 4",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])фото-звіт(?![\\w’'ʼ-])",
+      "replacement": "фотозвіт",
+      "kind": "правопис",
+      "explanation": "Перевірити написання складного іменника з незмінним іншомовним першим компонентом.",
+      "examples": {
+        "positive": [
+          "фото-звіт"
+        ],
+        "negative": [
+          "фотозвіт"
+        ]
+      }
+    },
+    {
+      "id": "COM03",
+      "category": "Складні слова",
+      "section": "§ 36, ч. 1, п. 4",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])аудіо-запис(?![\\w’'ʼ-])",
+      "replacement": "аудіозапис",
+      "kind": "правопис",
+      "explanation": "Перевірити написання складного іменника з незмінним іншомовним першим компонентом.",
+      "examples": {
+        "positive": [
+          "аудіо-запис"
+        ],
+        "negative": [
+          "аудіозапис"
+        ]
+      }
+    },
+    {
+      "id": "COM04",
+      "category": "Складні слова",
+      "section": "§ 36, ч. 1, п. 4",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])медіа-грамотність(?![\\w’'ʼ-])",
+      "replacement": "медіаграмотність",
+      "kind": "правопис",
+      "explanation": "Перевірити написання складного іменника з незмінним іншомовним першим компонентом.",
+      "examples": {
+        "positive": [
+          "медіа-грамотність"
+        ],
+        "negative": [
+          "медіаграмотність"
+        ]
+      }
+    },
+    {
+      "id": "COM05",
+      "category": "Складні слова",
+      "section": "§ 36, ч. 1, п. 4",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])медіа-холдинг(?![\\w’'ʼ-])",
+      "replacement": "медіахолдинг",
+      "kind": "правопис",
+      "explanation": "Перевірити написання складного іменника з незмінним іншомовним першим компонентом.",
+      "examples": {
+        "positive": [
+          "медіа-холдинг"
+        ],
+        "negative": [
+          "медіахолдинг"
+        ]
+      }
+    },
+    {
+      "id": "COM06",
+      "category": "Складні слова",
+      "section": "§ 36, ч. 1, п. 4",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])кіно-зал(?![\\w’'ʼ-])",
+      "replacement": "кінозал",
+      "kind": "правопис",
+      "explanation": "Перевірити написання складного іменника з незмінним іншомовним першим компонентом.",
+      "examples": {
+        "positive": [
+          "кіно-зал"
+        ],
+        "negative": [
+          "кінозал"
+        ]
+      }
+    },
+    {
+      "id": "COM07",
+      "category": "Складні слова",
+      "section": "§ 36, ч. 1, п. 4",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])вело-пробіг(?![\\w’'ʼ-])",
+      "replacement": "велопробіг",
+      "kind": "правопис",
+      "explanation": "Перевірити написання складного іменника з незмінним іншомовним першим компонентом.",
+      "examples": {
+        "positive": [
+          "вело-пробіг"
+        ],
+        "negative": [
+          "велопробіг"
+        ]
+      }
+    },
+    {
+      "id": "IF02",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проекту(?![\\w’'ʼ-])",
+      "replacement": "проєкту",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проекту"
+        ],
+        "negative": [
+          "проєкту"
+        ]
+      }
+    },
+    {
+      "id": "IF03",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектом(?![\\w’'ʼ-])",
+      "replacement": "проєктом",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектом"
+        ],
+        "negative": [
+          "проєктом"
+        ]
+      }
+    },
+    {
+      "id": "IF04",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проекті(?![\\w’'ʼ-])",
+      "replacement": "проєкті",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проекті"
+        ],
+        "negative": [
+          "проєкті"
+        ]
+      }
+    },
+    {
+      "id": "IF05",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проекти(?![\\w’'ʼ-])",
+      "replacement": "проєкти",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проекти"
+        ],
+        "negative": [
+          "проєкти"
+        ]
+      }
+    },
+    {
+      "id": "IF06",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектів(?![\\w’'ʼ-])",
+      "replacement": "проєктів",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектів"
+        ],
+        "negative": [
+          "проєктів"
+        ]
+      }
+    },
+    {
+      "id": "IF07",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектам(?![\\w’'ʼ-])",
+      "replacement": "проєктам",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектам"
+        ],
+        "negative": [
+          "проєктам"
+        ]
+      }
+    },
+    {
+      "id": "IF08",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектами(?![\\w’'ʼ-])",
+      "replacement": "проєктами",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектами"
+        ],
+        "negative": [
+          "проєктами"
+        ]
+      }
+    },
+    {
+      "id": "IF09",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектах(?![\\w’'ʼ-])",
+      "replacement": "проєктах",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектах"
+        ],
+        "negative": [
+          "проєктах"
+        ]
+      }
+    },
+    {
+      "id": "IF10",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектний(?![\\w’'ʼ-])",
+      "replacement": "проєктний",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектний"
+        ],
+        "negative": [
+          "проєктний"
+        ]
+      }
+    },
+    {
+      "id": "IF11",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектна(?![\\w’'ʼ-])",
+      "replacement": "проєктна",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектна"
+        ],
+        "negative": [
+          "проєктна"
+        ]
+      }
+    },
+    {
+      "id": "IF12",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектне(?![\\w’'ʼ-])",
+      "replacement": "проєктне",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектне"
+        ],
+        "negative": [
+          "проєктне"
+        ]
+      }
+    },
+    {
+      "id": "IF13",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектні(?![\\w’'ʼ-])",
+      "replacement": "проєктні",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектні"
+        ],
+        "negative": [
+          "проєктні"
+        ]
+      }
+    },
+    {
+      "id": "IF14",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектування(?![\\w’'ʼ-])",
+      "replacement": "проєктування",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектування"
+        ],
+        "negative": [
+          "проєктування"
+        ]
+      }
+    },
+    {
+      "id": "IF15",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектувати(?![\\w’'ʼ-])",
+      "replacement": "проєктувати",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектувати"
+        ],
+        "negative": [
+          "проєктувати"
+        ]
+      }
+    },
+    {
+      "id": "IF16",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектує(?![\\w’'ʼ-])",
+      "replacement": "проєктує",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектує"
+        ],
+        "negative": [
+          "проєктує"
+        ]
+      }
+    },
+    {
+      "id": "IF17",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектної(?![\\w’'ʼ-])",
+      "replacement": "проєктної",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектної"
+        ],
+        "negative": [
+          "проєктної"
+        ]
+      }
+    },
+    {
+      "id": "IF18",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проектних(?![\\w’'ʼ-])",
+      "replacement": "проєктних",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проектних"
+        ],
+        "negative": [
+          "проєктних"
+        ]
+      }
+    },
+    {
+      "id": "IF19",
+      "category": "Іншомовні слова",
+      "section": "§ 126, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])проекції(?![\\w’'ʼ-])",
+      "replacement": "проєкції",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "проекції"
+        ],
+        "negative": [
+          "проєкції"
+        ]
+      }
+    },
+    {
+      "id": "EX01",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "(?<![\\w’'ʼ-])будьласка(?![\\w’'ʼ-])",
+      "replacement": "будь ласка",
+      "kind": "рекомендація",
+      "explanation": "Редакторська ознака; перевірити оформлення за контекстом.",
+      "examples": {
+        "positive": [
+          "будьласка"
+        ],
+        "negative": [
+          "будь ласка"
+        ]
+      }
+    },
+    {
+      "id": "EX02",
+      "category": "Редакторська рекомендація",
+      "section": null,
+      "source": null,
+      "pattern": "(?<![\\w’'ʼ-])будь\\-ласка(?![\\w’'ʼ-])",
+      "replacement": "будь ласка",
+      "kind": "рекомендація",
+      "explanation": "Редакторська ознака; перевірити оформлення за контекстом.",
+      "examples": {
+        "positive": [
+          "будь-ласка"
+        ],
+        "negative": [
+          "будь ласка"
+        ]
+      }
+    },
+    {
+      "id": "EX03",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пятьох(?![\\w’'ʼ-])",
+      "replacement": "п’ятьох",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "пятьох"
+        ],
+        "negative": [
+          "п’ятьох"
+        ]
+      }
+    },
+    {
+      "id": "EX04",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])девятий(?![\\w’'ʼ-])",
+      "replacement": "дев’ятий",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "девятий"
+        ],
+        "negative": [
+          "дев’ятий"
+        ]
+      }
+    },
+    {
+      "id": "EX05",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])пятий(?![\\w’'ʼ-])",
+      "replacement": "п’ятий",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "пятий"
+        ],
+        "negative": [
+          "п’ятий"
+        ]
+      }
+    },
+    {
+      "id": "EX06",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])памятка(?![\\w’'ʼ-])",
+      "replacement": "пам’ятка",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "памятка"
+        ],
+        "negative": [
+          "пам’ятка"
+        ]
+      }
+    },
+    {
+      "id": "EX08",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])розвязати(?![\\w’'ʼ-])",
+      "replacement": "розв’язати",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "розвязати"
+        ],
+        "negative": [
+          "розв’язати"
+        ]
+      }
+    },
+    {
+      "id": "EX09",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])розвязок(?![\\w’'ʼ-])",
+      "replacement": "розв’язок",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "розвязок"
+        ],
+        "negative": [
+          "розв’язок"
+        ]
+      }
+    },
+    {
+      "id": "EX10",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])розвязання(?![\\w’'ʼ-])",
+      "replacement": "розв’язання",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "розвязання"
+        ],
+        "negative": [
+          "розв’язання"
+        ]
+      }
+    },
+    {
+      "id": "EX11",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])обєкт(?![\\w’'ʼ-])",
+      "replacement": "об’єкт",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "обєкт"
+        ],
+        "negative": [
+          "об’єкт"
+        ]
+      }
+    },
+    {
+      "id": "EX12",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])обєднання(?![\\w’'ʼ-])",
+      "replacement": "об’єднання",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "обєднання"
+        ],
+        "negative": [
+          "об’єднання"
+        ]
+      }
+    },
+    {
+      "id": "EX13",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])сімя(?![\\w’'ʼ-])",
+      "replacement": "сім’я",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "сімя"
+        ],
+        "negative": [
+          "сім’я"
+        ]
+      }
+    },
+    {
+      "id": "EX14",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])мякий(?![\\w’'ʼ-])",
+      "replacement": "м’який",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "мякий"
+        ],
+        "negative": [
+          "м’який"
+        ]
+      }
+    },
+    {
+      "id": "EX15",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])імя(?![\\w’'ʼ-])",
+      "replacement": "ім’я",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "імя"
+        ],
+        "negative": [
+          "ім’я"
+        ]
+      }
+    },
+    {
+      "id": "EX16",
+      "category": "Орфографія",
+      "section": "§ 7",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])піря(?![\\w’'ʼ-])",
+      "replacement": "пір’я",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "піря"
+        ],
+        "negative": [
+          "пір’я"
+        ]
+      }
+    },
+    {
+      "id": "EX17",
+      "category": "Орфографія",
+      "section": "§ 27",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])кіньчик(?![\\w’'ʼ-])",
+      "replacement": "кінчик",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "кіньчик"
+        ],
+        "negative": [
+          "кінчик"
+        ]
+      }
+    },
+    {
+      "id": "EX18",
+      "category": "Орфографія",
+      "section": "§ 27",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])меншь(?![\\w’'ʼ-])",
+      "replacement": "менш",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "меншь"
+        ],
+        "negative": [
+          "менш"
+        ]
+      }
+    },
+    {
+      "id": "EX20",
+      "category": "Орфографія",
+      "section": "§ 30",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])знаня(?![\\w’'ʼ-])",
+      "replacement": "знання",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "знаня"
+        ],
+        "negative": [
+          "знання"
+        ]
+      }
+    },
+    {
+      "id": "EX21",
+      "category": "Орфографія",
+      "section": "§ 30",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])завданя(?![\\w’'ʼ-])",
+      "replacement": "завдання",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "завданя"
+        ],
+        "negative": [
+          "завдання"
+        ]
+      }
+    },
+    {
+      "id": "EX22",
+      "category": "Орфографія",
+      "section": "§ 30",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])навчаня(?![\\w’'ʼ-])",
+      "replacement": "навчання",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "навчаня"
+        ],
+        "negative": [
+          "навчання"
+        ]
+      }
+    },
+    {
+      "id": "EX23",
+      "category": "Орфографія",
+      "section": "§ 30",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])читаня(?![\\w’'ʼ-])",
+      "replacement": "читання",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "читаня"
+        ],
+        "negative": [
+          "читання"
+        ]
+      }
+    },
+    {
+      "id": "EX24",
+      "category": "Орфографія",
+      "section": "§ 30",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])житя(?![\\w’'ʼ-])",
+      "replacement": "життя",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "житя"
+        ],
+        "negative": [
+          "життя"
+        ]
+      }
+    },
+    {
+      "id": "EX25",
+      "category": "Орфографія",
+      "section": "§ 30",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])питаня(?![\\w’'ʼ-])",
+      "replacement": "питання",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "питаня"
+        ],
+        "negative": [
+          "питання"
+        ]
+      }
+    },
+    {
+      "id": "EX26",
+      "category": "Орфографія",
+      "section": "§ 30",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])судя(?![\\w’'ʼ-])",
+      "replacement": "суддя",
+      "kind": "правопис",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "судя"
+        ],
+        "negative": [
+          "суддя"
+        ]
+      }
+    },
+    {
+      "id": "NC01",
+      "category": "Велика буква",
+      "section": "§ 54, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])Збройних\\s+сил\\s+України(?![\\w’'ʼ-])",
+      "replacement": "Збройних Сил України",
+      "kind": "регістр",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "Збройних сил України"
+        ],
+        "negative": [
+          "Збройних Сил України"
+        ]
+      }
+    },
+    {
+      "id": "NC02",
+      "category": "Велика буква",
+      "section": "§ 54, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])Збройними\\s+силами\\s+України(?![\\w’'ʼ-])",
+      "replacement": "Збройними Силами України",
+      "kind": "регістр",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "Збройними силами України"
+        ],
+        "negative": [
+          "Збройними Силами України"
+        ]
+      }
+    },
+    {
+      "id": "NC03",
+      "category": "Велика буква",
+      "section": "§ 54, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])Верховної\\s+ради\\s+України(?![\\w’'ʼ-])",
+      "replacement": "Верховної Ради України",
+      "kind": "регістр",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "Верховної ради України"
+        ],
+        "negative": [
+          "Верховної Ради України"
+        ]
+      }
+    },
+    {
+      "id": "NC04",
+      "category": "Велика буква",
+      "section": "§ 54, ч. 1",
+      "source": "https://mova.gov.ua/storage/app/sites/19/2026/rishennja-komisiji/01-03/sdm-ukrayinskii-pravopys-vidannia.pdf",
+      "pattern": "(?<![\\w’'ʼ-])Кабінету\\s+міністрів\\s+України(?![\\w’'ʼ-])",
+      "replacement": "Кабінету Міністрів України",
+      "kind": "регістр",
+      "explanation": "Звірити написання або оформлення за зазначеною нормою. Врахувати цитати й навчальні приклади.",
+      "examples": {
+        "positive": [
+          "Кабінету міністрів України"
+        ],
+        "negative": [
+          "Кабінету Міністрів України"
+        ]
+      }
+    }
+  ]
+}
